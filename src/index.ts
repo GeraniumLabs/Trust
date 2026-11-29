@@ -210,6 +210,35 @@ const handler = {
         if (!(await reg.exists())) return fail("Not found", 404);
         return json({ space: parts[2], url: `${url.origin}/api/spaces/${parts[2]}`, adminToken: await reg.newAdminKey("operator") });
       }
+      // POST /api/spaces/:id/erase -> erase memories, from the operator's own Worker only (the same
+      // internal rule as admin-key above; public requests get a plain 404, even with the admin key).
+      // { scope, actor } erases one scope; { all: true, actor } erases every scope in the space.
+      // The space, its scopes and sessions stay; each erased scope keeps a tombstone (who, when,
+      // how many, no content) that activity, why, history and impact report.
+      if (parts[1] === "spaces" && parts[3] === "erase" && !parts[4] && req.method === "POST") {
+        if (!internal(req)) return fail("Not found", 404);
+        const space = parts[2];
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        const all = body.all === true;
+        if (all === (typeof body.scope === "string")) return fail("erase needs either { scope } or { all: true }", 400);
+        const defs = await reg.scopes();
+        const targets = all ? defs : defs.filter((d) => d.id === body.scope);
+        if (!targets.length) return fail("Unknown scope", 404);
+        const actor = String(body.actor || "operator").slice(0, 200);
+        const stub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${space}:${scope}`)) as unknown as Scope;
+        const precedent = defs.find((d) => d.kind === "precedent")?.id ?? null;
+        const erased: { scope: string; count: number; at: number }[] = [];
+        for (const d of targets) {
+          const out = await stub(d.id).erase(actor);
+          // Promotion reviews of these memories wait in the precedent scope with their original text.
+          if (precedent && d.id !== precedent && !(all && targets.some((t) => t.id === precedent)) && out.ids.length) {
+            await stub(precedent).dropReviewsFrom(await Promise.all(out.ids.map((e) => opaqueRef(`${space}:${d.id}:${e}`))));
+          }
+          erased.push({ scope: d.id, count: out.count, at: out.at });
+        }
+        return json({ space, erased, total: erased.reduce((n, e) => n + e.count, 0) });
+      }
       // Demo and persistent spaces share every other route: /api/demo/:id/... and /api/spaces/:id/...
       if ((parts[1] !== "demo" && parts[1] !== "spaces") || !parts[2]) return fail("Not found", 404);
 

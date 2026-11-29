@@ -557,6 +557,88 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
   });
 }
 
+// ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
+{
+  const def = { name: "Erase", scopes: [{ id: "client-a", kind: "matter", client: "Acme" }, { id: "client-b", kind: "matter", client: "Globex" }, { id: "firm", kind: "precedent" }] };
+  const made = (await api("POST", "/spaces", def)).data;
+  const space = made.space;
+  const adm = made.adminToken;
+  const sa = (await api("POST", `/spaces/${space}/sessions`, { scope: "client-a", agent: "intake", supervisor: "Avery" }, adm)).data;
+  const sb = (await api("POST", `/spaces/${space}/sessions`, { scope: "client-b", agent: "intake", supervisor: "Avery" }, adm)).data;
+  const secret = "Acme wire cutoff is 4pm Eastern";
+  const a1 = (await api("POST", `/spaces/${space}/remember`, { title: "Wire cutoff", body: `${secret} per the treasury letter.`, sources: [{ uri: "acme/treasury.pdf", hash: "t1" }] }, sa.token)).data;
+  const a2 = (await api("POST", `/spaces/${space}/remember`, { title: "Cutoff exception", body: "Holiday wires go a day early.", parents: [a1.id], derivation: "inferred" }, sa.token)).data;
+  const b1 = (await api("POST", `/spaces/${space}/remember`, { title: "Globex retention", body: "Globex keeps records seven years.", sources: [{ uri: "globex/policy.pdf", hash: "g1" }] }, sb.token)).data;
+  await api("POST", `/spaces/${space}/recall`, { query: "wire cutoff" }, sa.token);
+  const review = (await api("POST", `/spaces/${space}/promote`, { scope: "client-a", entry: a1.id }, adm)).data;
+  assert.equal(review.status, "pending");
+
+  await test("erase is for the operator's own Worker only: public calls get a plain 404", async () => {
+    const outside = { "content-type": "application/json", "cf-connecting-ip": "203.0.113.9" };
+    const pub = (token) => fetch(`${BASE}/api/spaces/${space}/erase`, { method: "POST", headers: { ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ scope: "client-a" }) });
+    assert.equal((await pub()).status, 404);
+    assert.equal((await pub(adm)).status, 404, "even with the space's admin key");
+    assert.equal((await api("POST", `/spaces/does-not-exist/erase`, { all: true })).status, 404, "unknown space");
+    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "nope" })).status, 404, "unknown scope");
+    assert.equal((await api("POST", `/spaces/${space}/erase`, {})).status, 400, "needs scope or all");
+    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "client-a", all: true })).status, 400, "not both");
+  });
+
+  await test("erasing one scope removes its content everywhere and leaves a tombstone", async () => {
+    const r = (await api("POST", `/spaces/${space}/erase`, { scope: "client-a", actor: "user:avery" })).data;
+    assert.deepEqual(r.erased.map((e) => [e.scope, e.count]), [["client-a", 2]]);
+    assert.equal(r.total, 2);
+    const rec = (await api("POST", `/spaces/${space}/recall`, { query: "wire cutoff" }, sa.token)).data;
+    assert.equal(rec.results.length, 0, "recall finds nothing");
+    const why = (await api("GET", `/spaces/${space}/why/client-a/${a1.id}`, undefined, adm)).data;
+    assert.equal(why.entry, null);
+    assert.equal(why.erased.actor, "user:avery", "why says erased, by whom");
+    assert.equal(why.erased.count, 2);
+    const hist = (await api("GET", `/spaces/${space}/history/client-a/${a2.id}`, undefined, adm)).data;
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].status, "erased");
+    assert.equal(hist[0].body, null);
+    const imp = (await api("GET", `/spaces/${space}/impact/client-a/${a1.id}`, undefined, adm)).data;
+    assert.equal(imp.erased.erased, true);
+    assert.equal(imp.recalledBy.length, 0, "recall receipts are gone too");
+    const exp = (await api("GET", `/spaces/${space}/export/client-a`, undefined, adm)).data;
+    assert.equal(exp.files.filter((f) => f.path.startsWith("entries/")).length, 0, "export has no entries");
+    const stats = (await api("GET", `/spaces/${space}/stats`, undefined, adm)).data;
+    assert.deepEqual(stats.scopes, { "client-a": 0, "client-b": 1, firm: 0 });
+    const graph = (await api("GET", `/spaces/${space}/graph`, undefined, adm)).data;
+    assert.equal(graph.graphs["client-a"].entries.length, 0);
+    assert.equal(graph.graphs["client-a"].sources.length, 0, "sources go with the memories");
+    assert.equal(graph.graphs.firm.reviews.length, 0, "the pending promotion review (with its original text) is gone");
+    const act = (await api("GET", `/spaces/${space}/activity`, undefined, adm)).data;
+    const tomb = act.events.find((e) => e.kind === "erased");
+    assert.equal(tomb.scope, "client-a");
+    assert.equal(tomb.actor, "user:avery");
+    assert.equal(tomb.count, 2);
+    const everything = JSON.stringify([why, hist, imp, exp, graph, act]);
+    assert.ok(!everything.includes("wire cutoff") && !everything.includes("4pm") && !everything.includes("treasury"), "no erased content anywhere");
+    assert.equal((await api("GET", `/spaces/${space}/why/client-b/${b1.id}`, undefined, adm)).data.entry.id, b1.id, "the other scope is untouched");
+  });
+
+  await test("an erased scope keeps working, and never reuses an erased id", async () => {
+    const n = (await api("POST", `/spaces/${space}/remember`, { title: "New intake", body: "Fresh matter notes after erasure.", sources: [{ uri: "acme/new.pdf", hash: "n1" }] }, sa.token)).data;
+    assert.notEqual(n.id, a1.id);
+    assert.notEqual(n.id, a2.id);
+    assert.equal(Number(n.id.split("-").pop()), Number(a2.id.split("-").pop()) + 1);
+  });
+
+  await test("erasing the whole space empties every scope; the space itself stays", async () => {
+    const r = (await api("POST", `/spaces/${space}/erase`, { all: true, actor: "user:avery" })).data;
+    assert.deepEqual(r.erased.map((e) => e.scope), ["client-a", "client-b", "firm"]);
+    assert.equal(r.total, 2);
+    const stats = (await api("GET", `/spaces/${space}/stats`, undefined, adm)).data;
+    assert.equal(stats.total, 0);
+    assert.equal((await api("GET", `/spaces/${space}`, undefined, adm)).status, 200, "space and scopes remain");
+    const act = (await api("GET", `/spaces/${space}/activity`, undefined, adm)).data;
+    assert.equal(act.events.filter((e) => e.kind === "erased").length, 4, "one tombstone per erasure, per scope");
+    assert.ok(!JSON.stringify(act).includes("Globex keeps"), "no erased content in activity");
+  });
+}
+
 // ---------- persistent spaces ----------
 {
   let space, spaceAdmin, sess;
