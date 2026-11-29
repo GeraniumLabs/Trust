@@ -93,6 +93,7 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 | GET | `/api/me`, `/api/me/spaces` | signed in | Who's signed in; their spaces (no keys) |
 | POST | `/api/me/spaces/:id/admin-key` | the space's owner | A new admin token; earlier ones stop working |
 | POST | `/api/spaces/:id/admin-key` | the operator's own Worker | A new admin token for a space; earlier ones stop working. Not reachable from the internet |
+| POST | `/api/spaces/:id/erase` | the operator's own Worker | Erase memories: `{ scope, actor }` for one scope, `{ all: true, actor }` for every scope. Content, versions, sources, receipts and pending promotion reviews go; the space, scopes, sessions and id counters stay. Each erased scope keeps a tombstone (actor, time, count, no content) that `activity` shows as `erased` and `why` / `history` / `impact` report for an erased id. Not reachable from the internet |
 | GET | `activity` | admin, or the signed-in owner | One newest-first stream: writes, recalls, judge decisions, status changes, conflicts, sessions, merges, refusals |
 | GET / DELETE | `/api/spaces/:id` | admin | The space and its scopes; or delete it and all its memory (`?confirm=<id>`) |
 | GET / POST | `scopes` | admin | List scopes, or add one `{ id, label, kind, client? }` |

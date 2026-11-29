@@ -54,6 +54,9 @@ export class Scope extends DurableObject<ScopeEnv> {
     sql.exec(`CREATE TABLE IF NOT EXISTS corroborations (n INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT, agent TEXT, session TEXT, supervisor TEXT, step INTEGER, sources TEXT, judge TEXT, confidence REAL, at INTEGER)`);
     // Pairs the judge wasn't sure about. No action was taken; the agent was told and decides.
     sql.exec(`CREATE TABLE IF NOT EXISTS unsure (id TEXT PRIMARY KEY, entry TEXT, other TEXT, first_rel TEXT, first_conf REAL, first_judge TEXT, second_rel TEXT, second_conf REAL, second_judge TEXT, status TEXT, decided_by TEXT, decision TEXT, at INTEGER)`);
+    // Erasures: what was erased, by whom and when, never what it said. The custody record of a
+    // deliberate deletion, so the chain shows an erasure rather than a gap.
+    sql.exec(`CREATE TABLE IF NOT EXISTS tombstones (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, count INTEGER, up_to INTEGER)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS receipts_entry ON receipts (entry)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS entries_session ON entries (origin_session)`);
     try {
@@ -89,6 +92,45 @@ export class Scope extends DurableObject<ScopeEnv> {
   async destroy() {
     await this.ctx.storage.deleteAll();
     this.ready = false;
+  }
+
+  /**
+   * Erase every memory in this scope: entries, versions, sources, links, recall receipts,
+   * judgments, corroborations, unsure notes, conflicts and promotion reviews. One transaction.
+   * Kept: the id counters (so an erased id is never reused) and a tombstone with the actor,
+   * time and count, which activity, why, history and impact report in place of the content.
+   */
+  async erase(actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const ids = (sql.exec(`SELECT id FROM entries`).toArray() as any[]).map((r) => r.id as string);
+    const upTo = Number((sql.exec(`SELECT v FROM meta WHERE k = 'entry'`).toArray()[0] as any)?.v ?? 0);
+    const at = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const t of ["entries", "entry_versions", "sources", "entry_sources", "entry_parents", "receipts", "reviews", "relations", "corroborations", "unsure", "conflicts"]) sql.exec(`DELETE FROM ${t}`);
+      if (this.fts) sql.exec(`DELETE FROM entries_fts`);
+      sql.exec(`INSERT INTO tombstones (at, actor, count, up_to) VALUES (?, ?, ?, ?)`, at, actor, ids.length, upTo);
+    });
+    return { ids, count: ids.length, at, actor };
+  }
+
+  /** Drop promotion reviews that came from erased memories: pending and rejected ones still hold the original text. */
+  async dropReviewsFrom(refs: string[]) {
+    this.init();
+    if (!refs.length) return 0;
+    const sql = this.ctx.storage.sql;
+    let n = 0;
+    for (const ref of refs) n += sql.exec(`DELETE FROM reviews WHERE from_ref = ? AND status != 'approved'`, ref).rowsWritten;
+    return n;
+  }
+
+  /** The tombstone covering an id that was erased from this scope, or null. */
+  private erasedAs(id: string) {
+    const n = Number(/-(\d+)$/.exec(String(id))?.[1]);
+    if (!n) return null;
+    if (this.ctx.storage.sql.exec(`SELECT 1 FROM entries WHERE id = ?`, id).toArray().length) return null;
+    const t = this.ctx.storage.sql.exec(`SELECT at, actor, count FROM tombstones WHERE up_to >= ? ORDER BY n LIMIT 1`, n).toArray()[0] as any;
+    return t ? { erased: true, at: t.at, actor: t.actor, count: t.count } : null;
   }
 
   // ---------- writes ----------
@@ -636,19 +678,24 @@ export class Scope extends DurableObject<ScopeEnv> {
       e.parents.forEach(walk);
     };
     walk(id);
-    return { entry: chain[0] ?? null, chain };
+    const erased = chain.length ? null : this.erasedAs(id);
+    return erased ? { entry: null, chain, erased } : { entry: chain[0] ?? null, chain };
   }
 
   // Forward: entries derived from it, and every session that recalled any of them.
   async impact(id: string) {
     this.init();
     const affected = this.descendants([id]);
-    return { entry: id, derived: affected.filter((x) => x !== id), recalledBy: this.sessionsThatRecalled(affected) };
+    const erased = this.erasedAs(id);
+    return { entry: id, derived: affected.filter((x) => x !== id), recalledBy: this.sessionsThatRecalled(affected), ...(erased ? { erased } : {}) };
   }
 
   async history(id: string) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM entry_versions WHERE id = ? ORDER BY version`, id).toArray();
+    const rows = this.ctx.storage.sql.exec(`SELECT * FROM entry_versions WHERE id = ? ORDER BY version`, id).toArray();
+    const erased = rows.length ? null : this.erasedAs(id);
+    // An erased memory's history is one row saying so: no body, no earlier versions.
+    return erased ? [{ id, version: null, status: "erased", body: null, actor: erased.actor, note: `erased (${erased.count} ${erased.count === 1 ? "memory" : "memories"} in this scope)`, at: erased.at }] : rows;
   }
 
   /** What happened to this scope's memories, as events, newest first. */
@@ -672,6 +719,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     for (const u of rows(`SELECT * FROM unsure ORDER BY at DESC LIMIT ?`, limit)) {
       out.push({ at: u.at, kind: "unsure", entry: u.entry, other: u.other, title: t(u.entry), otherTitle: t(u.other), relation: u.first_rel, confidence: u.first_conf, judge: u.first_judge, second: u.second_rel ? { relation: u.second_rel, confidence: u.second_conf, judge: u.second_judge } : null, status: u.status, decision: u.decision });
     }
+    for (const t of rows(`SELECT * FROM tombstones ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: t.at, kind: "erased", actor: t.actor, count: t.count, detail: `${t.count} ${t.count === 1 ? "memory" : "memories"} erased` });
     for (const c of rows(`SELECT * FROM conflicts ORDER BY at DESC LIMIT ?`, limit)) out.push({ at: c.at, kind: "conflict", entry: c.a, other: c.b, title: t(c.a), otherTitle: t(c.b), detail: c.reason, status: c.status, resolution: c.resolution });
     return out.sort((a, b) => b.at - a.at).slice(0, limit);
   }
