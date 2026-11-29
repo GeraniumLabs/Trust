@@ -127,6 +127,8 @@ async function creationLimit(req: Request, env: Env, user: User | null): Promise
 
 const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? null;
 
+const INTERNAL_READ_ACTIONS = new Set<string | undefined>([undefined, "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats"]);
+
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
@@ -224,10 +226,14 @@ const handler = {
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
       // is accepted only as a cross-check against the token.
-      const caller = await reg.authenticate(bearer(req));
+      const token = bearer(req);
+      const caller = await reg.authenticate(token);
       // A space's owner, signed in, may read it in the browser (GET only) without pasting its admin key.
       const ownerReading = !caller && req.method === "GET" && !!user && (await reg.owner().catch(() => null))?.id === user.id;
-      const isAdmin = caller?.kind === "admin" || ownerReading;
+      // The operator's own Worker (over a service binding: no CF-Connecting-IP) may also read these
+      // space GET routes without holding the space admin token; writes and invalid tokens still fail.
+      const internalReading = !token && !caller && parts[1] === "spaces" && req.method === "GET" && internal(req) && INTERNAL_READ_ACTIONS.has(action);
+      const isAdmin = caller?.kind === "admin" || ownerReading || internalReading;
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
       const needAgent = () => {

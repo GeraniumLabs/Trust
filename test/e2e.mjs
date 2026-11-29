@@ -559,7 +559,7 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
 
 // ---------- persistent spaces ----------
 {
-  let space, spaceAdmin, sess;
+  let space, spaceAdmin, sess, entryId;
   await test("the operator's own Worker can create a persistent space, with its own scopes and admin token", async () => {
     const def = { name: "Mergery", scopes: [{ id: "mergery", label: "mergery.dev repo", kind: "project" }] };
     assert.equal((await api("POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
@@ -575,6 +575,7 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
   await test("memories in a project scope get its prefix, and recall works without a precedent scope", async () => {
     sess = (await api("POST", `/spaces/${space}/sessions`, { scope: "mergery", agent: "builder-1", supervisor: "Jonathan" }, spaceAdmin)).data;
     const e = (await api("POST", `/spaces/${space}/remember`, { title: "Coordinator owns the tables", body: "In Mergery, the coordinator Durable Object owns the decisions and notes tables.", sources: [{ uri: "src/coordinator.ts", hash: "553289b" }] }, sess.token)).data;
+    entryId = e.id;
     assert.match(e.id, /^mergery-\d+$/);
     const rec = (await api("POST", `/spaces/${space}/recall`, { query: "who owns the notes tables" }, sess.token)).data;
     assert.equal(rec.results[0].id, e.id);
@@ -603,6 +604,31 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.equal((await api("POST", `/spaces/${space}/scopes`, { id: "docs", kind: "project" }, spaceAdmin)).status, 400, "no duplicates");
     const g = (await api("GET", `/spaces/${space}/graph`, undefined, spaceAdmin)).data;
     assert.deepEqual(Object.keys(g.graphs).sort(), ["docs", "mergery"]);
+  });
+
+  await test("the operator's own Worker can read a space without a token; public callers and writes still need one", async () => {
+    const outside = { "cf-connecting-ip": "203.0.113.9" };
+    const pubGet = (path) => fetch(`${BASE}/api${path}`, { headers: outside });
+    const readPaths = [
+      `/spaces/${space}`,
+      `/spaces/${space}/scopes`,
+      `/spaces/${space}/activity`,
+      `/spaces/${space}/graph`,
+      `/spaces/${space}/history/mergery/${entryId}`,
+      `/spaces/${space}/why/mergery/${entryId}`,
+      `/spaces/${space}/impact/mergery/${entryId}`,
+      `/spaces/${space}/conflicts/mergery`,
+      `/spaces/${space}/stats`,
+    ];
+    for (const p of readPaths) {
+      assert.equal((await api("GET", p)).status, 200, `internal GET ${p}`);
+      assert.equal((await pubGet(p)).status, 401, `public GET ${p} still needs a token`);
+    }
+    assert.equal((await api("POST", `/spaces/${space}/remember`, { scope: "mergery", title: "No token", body: "Should be refused." })).status, 401, "internal POST remember refused");
+    assert.equal((await api("POST", `/spaces/${space}/rollback`, { scope: "mergery", session: sess.id })).status, 401, "internal POST rollback refused");
+    assert.equal((await api("POST", `/spaces/${space}/retract`, { scope: "mergery", entry: entryId, reason: "no token" })).status, 401, "internal POST retract refused");
+    assert.equal((await api("POST", `/spaces/${space}/scopes`, { id: "extra", kind: "project" })).status, 401, "internal POST scopes refused");
+    assert.equal((await api("GET", `/spaces/${space}/sessions`)).status, 401, "internal GET on non-read route refused");
   });
 
   await test("deleting a space needs confirmation and removes everything", async () => {
