@@ -469,6 +469,30 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { format: "okf-style bundle (OKF v0.2 fields where they map)", files };
   }
 
+  /**
+   * One page of the JSON provenance export, oldest first. `after` is the cursor from the previous
+   * page (null for the first). Each memory carries every version (status, note, actor, time), its
+   * sources and parents, and every recall of it: which session, at which step and rank, and when.
+   */
+  async exportPage(after: string | null, limit: number) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const cut = after ? after.indexOf(":") : -1;
+    const at = cut > 0 ? Number(after!.slice(0, cut)) : -1;
+    const from = cut > 0 ? after!.slice(cut + 1) : "";
+    const ids = sql
+      .exec(`SELECT id, created_at FROM entries WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at, id LIMIT ?`, at, at, from, limit + 1)
+      .toArray() as any[];
+    const page = ids.slice(0, limit);
+    const entries = page.map((r) => ({
+      ...this.get(r.id)!,
+      versions: sql.exec(`SELECT version, status, body, actor, note, at FROM entry_versions WHERE id = ? ORDER BY version`, r.id).toArray(),
+      recalls: sql.exec(`SELECT session, step, rank, version, at FROM receipts WHERE entry = ? ORDER BY n`, r.id).toArray(),
+    }));
+    const last = page[page.length - 1];
+    return { entries, next: ids.length > limit && last ? `${last.created_at}:${last.id}` : null };
+  }
+
   private setStatus(ids: string[], status: Status, actor: string, note: string) {
     const sql = this.ctx.storage.sql;
     const now = Date.now();

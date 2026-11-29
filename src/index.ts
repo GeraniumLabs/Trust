@@ -105,6 +105,18 @@ function internal(req: Request) {
   return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
 }
 
+/**
+ * Read-only admin for the operator's own Worker (U4): a GET from an internal caller that asks for it
+ * with `X-Trust-Internal-Read: 1` counts as admin, for these reads only. The operator's control
+ * plane never holds a space's admin token, but its logs, explorer and export need to read a space.
+ * The header keeps plain local requests (which are also "internal") behaving as before; a public
+ * caller can send it but always carries CF-Connecting-IP, so it changes nothing for them.
+ */
+const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "export"]);
+function internalRead(req: Request, action: string | undefined) {
+  return req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && internal(req) && INTERNAL_READS.has(action ?? "");
+}
+
 const counter = (env: Env, name: string) => env.REGISTRY.get(env.REGISTRY.idFromName(`__limit:${name}`)) as unknown as Registry;
 const tooMany = (what: string, retryAfter: number) =>
   new Response(JSON.stringify({ error: `${what} Try again in ${Math.ceil(retryAfter / 3600)} hour(s).` }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(retryAfter) } });
@@ -227,7 +239,7 @@ const handler = {
       const caller = await reg.authenticate(bearer(req));
       // A space's owner, signed in, may read it in the browser (GET only) without pasting its admin key.
       const ownerReading = !caller && req.method === "GET" && !!user && (await reg.owner().catch(() => null))?.id === user.id;
-      const isAdmin = caller?.kind === "admin" || ownerReading;
+      const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, action));
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
       const needAgent = () => {
@@ -465,6 +477,20 @@ const handler = {
 
         case "export": {
           { const denied = needAdmin(); if (denied) return denied; }
+          // ?format=json -> the provenance export, read in pages so no caller has to hold a whole
+          // space: GET export?format=json is the space (scopes, sessions, recorded changes);
+          // GET export/:scope?format=json&after=&limit= is one page of that scope's memories, each
+          // with every version, its sources and parents, and every recall of it.
+          if (url.searchParams.get("format") === "json") {
+            if (!parts[4]) {
+              const info = await reg.info();
+              const state = await reg.state();
+              return json({ export: "trust-space", version: 1, space: demo, name: info.name, created_at: info.created_at, scopes: spaceScopes, sessions: state.sessions, changes: state.changes });
+            }
+            if (!scopeDef(parts[4])) return fail("Unknown scope", 404);
+            const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+            return json(await scopeStub(parts[4]).exportPage(url.searchParams.get("after"), limit));
+          }
           const sc = scopeDef(parts[4]);
           if (!sc) return fail("Unknown scope", 404);
           return json(await scopeStub(sc.id).exportBundle(sc.label));

@@ -115,12 +115,16 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 | GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts, or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
 | GET | `verify/:scope/:id` | either | Check a memory's signature over its origin and source versions |
 | GET | `export/:scope` | admin | The scope as an OKF-style bundle: one Markdown file per memory, plus `log.md` and `index.md` |
+| GET | `export?format=json` | admin | The space part of the JSON provenance export: scopes, agent sessions and recorded changes |
+| GET | `export/:scope?format=json&after=&limit=` | admin | One page (up to 500, default 200) of a scope's memories, oldest first: each with every version, sources, parents and every recall of it. `next` is the cursor for `after`, `null` on the last page |
 | POST | `relate` | agent | The agent's decision on two memories: `{ session, scope, entry, other, relation, note }` |
 | GET | `judge-config` | admin | The judge in use and the bars it must clear |
 | GET | `relations/:scope` | admin | Every judgment made on writes: relation, confidence, judge, and what Trust did |
 | POST | `judge` | admin | Judge `{ newer, older[] }` without storing anything (used by `eval/`) |
 | GET | `graph` | admin | Everything, for the demo's graph view |
 | GET | `stats` | admin, or the signed-in owner | Stored memory count per scope, and the space total. One `COUNT(*)` per scope, cheap to poll |
+
+**Reads for the operator's own Worker.** A `GET` over a service binding (no `CF-Connecting-IP`, the same rule as space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats` and `export`. Every write still needs a real token, and a request from the internet is unchanged, header or not.
 
 ## The judge
 

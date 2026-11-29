@@ -605,6 +605,57 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.deepEqual(Object.keys(g.graphs).sort(), ["docs", "mergery"]);
   });
 
+  await test("the operator's own Worker can read a space without its admin key, and only read", async () => {
+    const ir = { "x-trust-internal-read": "1" };
+    const inside = (method, path, body) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...ir }, body: body ? JSON.stringify(body) : undefined });
+    const outside = (path, token) => fetch(`${BASE}/api${path}`, { headers: { ...ir, "cf-connecting-ip": "203.0.113.9", ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+    const e = (await api("POST", `/spaces/${space}/remember`, { title: "Notice period is 30 days", body: "The engagement letter sets a 30-day notice period.", sources: [{ uri: "docs/engagement-letter.pdf", hash: "v3" }] }, sess.token)).data;
+    for (const p of ["", "/scopes", "/activity", "/graph", `/history/mergery/${e.id}`, `/why/mergery/${e.id}`, `/impact/mergery/${e.id}`, "/conflicts/mergery", "/stats", "/export?format=json", "/export/mergery?format=json"]) {
+      assert.equal((await inside("GET", `/spaces/${space}${p}`)).status, 200, `internal GET ${p || "/"}`);
+      assert.equal((await outside(`/spaces/${space}${p}`)).status, 401, `public GET ${p || "/"} still needs the token`);
+      assert.equal((await outside(`/spaces/${space}${p}`, spaceAdmin)).status, 200, `public GET ${p || "/"} with the token`);
+    }
+    assert.equal((await api("GET", `/spaces/${space}/graph`)).status, 401, "without the header, a local request is not admin");
+    assert.equal((await inside("GET", `/spaces/${space}/reviews`)).status, 401, "reads outside the list still need the token");
+    assert.equal((await inside("POST", `/spaces/${space}/remember`, { title: "x", body: "y" })).status, 401, "internal remember refused");
+    assert.equal((await inside("POST", `/spaces/${space}/rollback`, { scope: "mergery", session: sess.id })).status, 401, "internal rollback refused");
+    assert.equal((await inside("POST", `/spaces/${space}/retract`, { scope: "mergery", entry: e.id })).status, 401, "internal retract refused");
+    assert.equal((await inside("POST", `/spaces/${space}/scopes`, { id: "nope", kind: "project" })).status, 401, "internal scope add refused");
+    assert.equal((await inside("DELETE", `/spaces/${space}?confirm=${space}`)).status, 401, "internal delete refused");
+  });
+
+  await test("the JSON export pages through a scope with every version and recall", async () => {
+    const ex = (p) => api("GET", `/spaces/${space}/export${p}`, undefined, spaceAdmin).then((r) => r.data);
+    const head = await ex("?format=json");
+    assert.equal(head.export, "trust-space");
+    assert.equal(head.space, space);
+    assert.ok(head.sessions.some((s) => s.id === sess.id && s.agent === "builder-1"));
+    assert.deepEqual(head.scopes.map((s) => s.id).sort(), ["docs", "mergery"]);
+    const first = (await api("POST", `/spaces/${space}/remember`, { title: "Notice period is 45 days", body: "Letter v4 changes the notice period to 45 days.", sources: [{ uri: "docs/engagement-letter.pdf", hash: "v4" }] }, sess.token)).data;
+    await api("POST", `/spaces/${space}/recall`, { query: "notice period", step: 7 }, sess.token);
+    await api("POST", `/spaces/${space}/changes`, { session: sess.id, ref: "PR-9", title: "Draft uses the notice period" }, spaceAdmin);
+    const all = [];
+    let after = null;
+    do {
+      const page = await ex(`/mergery?format=json&limit=2${after ? `&after=${encodeURIComponent(after)}` : ""}`);
+      assert.ok(page.entries.length <= 2);
+      all.push(...page.entries);
+      after = page.next;
+    } while (after);
+    const graph = (await api("GET", `/spaces/${space}/graph`, undefined, spaceAdmin)).data.graphs.mergery;
+    assert.deepEqual(all.map((x) => x.id).sort(), graph.entries.map((x) => x.id).sort(), "pages cover every memory once");
+    for (const x of all) {
+      const hist = (await api("GET", `/spaces/${space}/history/mergery/${x.id}`, undefined, spaceAdmin)).data;
+      assert.deepEqual(x.versions.map((v) => [v.version, v.status, v.note]), hist.map((v) => [v.version, v.status, v.note]), `${x.id} versions match history`);
+    }
+    const mine = all.find((x) => x.id === first.id);
+    assert.equal(mine.sources[0].hash, "v4");
+    assert.ok(mine.recalls.some((r) => r.session === sess.id && r.step === 7), "the recall is in the export");
+    const head2 = await ex("?format=json");
+    assert.ok(head2.changes.some((c) => c.session === sess.id && c.ref === "PR-9"), "recorded changes are in the space part");
+    assert.equal((await api("GET", `/spaces/${space}/export/nope?format=json`, undefined, spaceAdmin)).status, 404);
+  });
+
   await test("deleting a space needs confirmation and removes everything", async () => {
     assert.equal((await api("DELETE", `/spaces/${space}`, undefined, spaceAdmin)).status, 400, "no confirm");
     assert.equal((await api("DELETE", `/spaces/${space}?confirm=${space}`, undefined, sess.token)).status, 403, "agents can't");
