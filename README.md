@@ -40,8 +40,8 @@ Origin is attached by the server from the session. Agents can add sources but ca
 Every call carries a bearer token, and the token alone decides who is calling.
 
 - **Admin token.** Returned once, when a space is created (`POST /api/demo`). It belongs to the person or service running the space: starting agent sessions, rollback, remove-by-source, walls, reviews, conflict resolution, the graph and exports. People create persistent spaces by signing in with GitHub on `/new`, and own what they create (below).
-- **Agent tokens.** Returned once, when the admin starts a session (`POST sessions`). The session fixes the agent's name, supervisor and scope, and every memory it writes carries them, so an agent can't claim to be someone else. Agents can remember, recall, relate and retract, and read provenance in their own scope (plus advisory precedent). Tokens expire after 12 hours.
-- **Revocation.** `POST sessions/:id/end` (the admin, or the session itself) ends a session and revokes its token. A wall pauses the supervisor's sessions on their next call.
+- **Agent tokens.** Returned once, when the admin starts a session (`POST sessions`). The session fixes the agent's name, supervisor and scope, and every memory it writes carries them, so an agent can't claim to be someone else. Agents can remember, recall, relate and retract, and read provenance in their own scope (plus advisory precedent). Tokens expire after 12 hours, unless the session was started with `durable: true` (for a long-lived MCP client config): a durable token works until its session is ended.
+- **Revocation.** `POST sessions/:id/end` (the admin, the operator's own Worker on a persistent space, or the session itself) ends a session and revokes its token. A wall pauses the supervisor's sessions on their next call.
 - **Storage.** Only a SHA-256 hash of each token is stored, so a copy of the database can't be replayed as credentials. Tokens are prefixed `trust_adm_` / `trust_agt_` so secret scanners can spot them.
 
 A session id in a request body is accepted only as a cross-check: if it doesn't match the token, the call is refused.
@@ -96,8 +96,8 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 | GET | `activity` | admin, or the signed-in owner | One newest-first stream: writes, recalls, judge decisions, status changes, conflicts, sessions, merges, refusals |
 | GET / DELETE | `/api/spaces/:id` | admin | The space and its scopes; or delete it and all its memory (`?confirm=<id>`) |
 | GET / POST | `scopes` | admin | List scopes, or add one `{ id, label, kind, client? }` |
-| POST | `sessions` | admin | Start an agent session bound to one scope. Returns the agent token |
-| POST | `sessions/:id/end` | admin or that agent | End a session and revoke its token |
+| POST | `sessions` | admin, or the operator's own Worker (persistent spaces) | Start an agent session bound to one scope. Returns the agent token. `durable: true` gives a token with no expiry |
+| POST | `sessions/:id/end` | admin, the operator's own Worker (persistent spaces), or that agent | End a session and revoke its token |
 | POST | `remember` | agent | Write a memory with sources and parents |
 | POST | `recall` | agent | Search the session's scope, plus advisory precedent. Writes recall receipts |
 | GET | `why/:scope/:id` | either | Chain back through parents to sources |

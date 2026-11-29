@@ -210,7 +210,9 @@ export class Registry extends DurableObject<RegistryEnv> {
 
   // Only the admin can start a session: the agent's name, supervisor and scope are fixed here,
   // and every memory it writes carries them. The token is returned once and never stored.
-  async startSession(scope: string, agent: string, supervisor: string): Promise<SessionInfo & { token: string; token_expires_at: number }> {
+  // A durable session's token has no expiry (for a long-lived MCP client config); it works until
+  // the session is ended, which revokes it.
+  async startSession(scope: string, agent: string, supervisor: string, opts: { durable?: boolean } = {}): Promise<SessionInfo & { token: string; token_expires_at: number | null }> {
     this.init();
     const sql = this.ctx.storage.sql;
     if (!sql.exec(`SELECT 1 FROM scopes WHERE id = ?`, scope).toArray().length) throw new Error(`Unknown scope ${scope}`);
@@ -224,9 +226,9 @@ export class Registry extends DurableObject<RegistryEnv> {
     if (!agent?.trim() || !supervisor?.trim()) throw new Error("agent and supervisor are required");
     sql.exec(`INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)`, s.id, s.scope, s.agent, s.supervisor, s.status, s.started_at);
     const token = newToken("agt");
-    const expires = Date.now() + AGENT_TOKEN_TTL_MS;
+    const expires = opts.durable ? null : Date.now() + AGENT_TOKEN_TTL_MS;
     sql.exec(`INSERT INTO tokens VALUES (?, 'agent', ?, ?, ?, NULL)`, await hashToken(token), id, Date.now(), expires);
-    this.log(agent, "start_session", scope, "ok", `${id} supervised by ${supervisor}`);
+    this.log(agent, "start_session", scope, "ok", `${id} supervised by ${supervisor}${opts.durable ? " (durable)" : ""}`);
     return { ...s, token, token_expires_at: expires };
   }
 

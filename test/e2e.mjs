@@ -597,6 +597,28 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     spaceAdmin = r.adminToken; // the rest of this section carries the new key
   });
 
+  await test("the operator's own Worker can start a durable session and end it; the public still needs the admin key", async () => {
+    const outside = { "cf-connecting-ip": "203.0.113.9" };
+    const pub = (method, path, body, token) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const who = { scope: "mergery", agent: "claude-desktop", supervisor: "Jonathan" };
+    assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).status, 401, "public, no token");
+    assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, sess.token)).status, 403, "public, an agent's token");
+    assert.equal(sess.token_expires_at > Date.now(), true, "sessions still expire by default");
+    const d = (await api("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).data; // no CF-Connecting-IP: the operator's own Worker
+    assert.match(d.token, /^trust_agt_/);
+    assert.equal(d.token_expires_at, null, "a durable token has no expiry");
+    const byAdmin = await (await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, spaceAdmin)).json();
+    assert.equal(byAdmin.token_expires_at, null, "the admin may start one too");
+    const mcp = async (token, method, params = {}) => (await fetch(`${BASE}/mcp/${space}`, { method: "POST", headers: { "content-type": "application/json", ...outside, authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json();
+    assert.equal((await mcp(d.token, "initialize", { protocolVersion: "2025-06-18" })).result.serverInfo.name, "trust");
+    const wrote = await mcp(d.token, "tools/call", { name: "memory_remember", arguments: { title: "Durable MCP clients", body: "A hosted MCP client keeps one durable session token.", sources: [{ uri: "docs/mcp.md", hash: "v1" }] } });
+    assert.equal(wrote.result.isError, false);
+    assert.equal((await pub("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).status, 401, "the public can't end it without a token");
+    assert.equal((await api("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
+    assert.match((await mcp(d.token, "tools/list")).error.message, /revoked/, "the next MCP call is refused");
+    assert.equal((await api("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even internally");
+  });
+
   await test("an admin can add a scope; agents can't", async () => {
     assert.equal((await api("POST", `/spaces/${space}/scopes`, { id: "docs", kind: "project" }, sess.token)).status, 403);
     assert.equal((await api("POST", `/spaces/${space}/scopes`, { id: "docs", label: "Docs site", kind: "project" }, spaceAdmin)).status, 200);

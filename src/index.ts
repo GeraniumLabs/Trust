@@ -274,14 +274,19 @@ const handler = {
         }
 
         case "sessions": {
-          // POST sessions/:id/end — the admin, or the agent ending its own session.
+          // The operator's own Worker over a service binding (the internal rule used for space
+          // creation and admin-key rotation) may start and end sessions without a token, so a
+          // hosted control plane that holds no admin tokens can issue and revoke agent credentials.
+          // Persistent spaces only, like admin-key rotation; demo spaces keep needing their key.
+          const operator = !caller && parts[1] === "spaces" && internal(req);
+          // POST sessions/:id/end — the admin, the operator, or the agent ending its own session.
           if (parts[4] && parts[5] === "end") {
-            if (!isAdmin && agent?.id !== parts[4]) return fail("Only the admin or the session itself can end it.", caller ? 403 : 401);
-            return json(await reg.endSession(parts[4], isAdmin ? "admin" : agent!.agent));
+            if (!isAdmin && !operator && agent?.id !== parts[4]) return fail("Only the admin or the session itself can end it.", caller ? 403 : 401);
+            return json(await reg.endSession(parts[4], isAdmin ? "admin" : operator ? "operator" : agent!.agent));
           }
-          const denied = needAdmin();
-          if (denied) return denied;
-          return json(await reg.startSession(body.scope, body.agent, body.supervisor));
+          if (!operator) { const denied = needAdmin(); if (denied) return denied; }
+          // durable: true -> the token never expires; it works until the session is ended.
+          return json(await reg.startSession(body.scope, body.agent, body.supervisor, { durable: body.durable === true }));
         }
 
         case "remember": {
