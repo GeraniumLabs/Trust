@@ -768,4 +768,157 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
   });
 }
 
+// ---------- recall filters (HTTP + MCP) ----------
+{
+  const def = { name: "Recall Filters", scopes: [{ id: "deal", label: "Deal room", kind: "project" }] };
+  const createdSpace = (await api("POST", "/spaces", def)).data;
+  const sp = createdSpace.space;
+  const spAdmin = createdSpace.adminToken;
+  const sA = (await api("POST", `/spaces/${sp}/sessions`, { scope: "deal", agent: "agent-alpha", supervisor: "Avery" }, spAdmin)).data;
+  const sB = (await api("POST", `/spaces/${sp}/sessions`, { scope: "deal", agent: "agent-beta", supervisor: "Blake" }, spAdmin)).data;
+
+  const rememberIn = (sess, body) => api("POST", `/spaces/${sp}/remember`, body, sess.token).then((r) => r.data);
+  const recallIn = (sess, body) => api("POST", `/spaces/${sp}/recall`, body, sess.token);
+
+  const m1 = await rememberIn(sA, {
+    title: "Engagement letter v3 governing law",
+    body: "Retainer governing law in engagement letter v3 is Delaware.",
+    kind: "decision",
+    derivation: "stated",
+    sources: [{ uri: "docs/engagement-letter.pdf", hash: "v3", kind: "doc" }],
+    step: 1,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const midTime = Date.now();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const m2 = await rememberIn(sA, {
+    title: "Engagement letter v4 retainer",
+    body: "Retainer cap in engagement letter v4 is 75k USD.",
+    kind: "decision",
+    derivation: "stated",
+    sources: [{ uri: "docs/engagement-letter.pdf", hash: "v4", kind: "doc" }],
+    step: 2,
+  });
+  const m3 = await rememberIn(sB, {
+    title: "Side letter retainer note",
+    body: "Retainer cap note from side letter.",
+    kind: "learning",
+    derivation: "observed",
+    sources: [{ uri: "docs/side-letter.md", hash: "v1", kind: "doc" }],
+    step: 1,
+  });
+  const m4 = await rememberIn(sB, {
+    title: "Unverified retainer rumor",
+    body: "Retainer cap might be waived.",
+    step: 2,
+  });
+
+  // Mark m1 (v3) stale while keeping m2 (v4) active.
+  const sc = await api("POST", `/spaces/${sp}/source-changed`, { scope: "deal", uri: "docs/engagement-letter.pdf", hash: "v4" }, spAdmin);
+  assert.ok(sc.data.flagged.includes(m1.id), "m1 is flagged stale");
+
+  await test("recall filters: unfiltered recall is unchanged", async () => {
+    const r = (await recallIn(sA, { query: "retainer cap", limit: 10 })).data;
+    const ids = r.results.map((e) => e.id);
+    assert.ok(ids.includes(m1.id) && ids.includes(m2.id) && ids.includes(m3.id) && ids.includes(m4.id));
+  });
+
+  await test("recall filters: source uri and optional version", async () => {
+    const byUri = (await recallIn(sA, { query: "retainer", source: "docs/engagement-letter.pdf", limit: 10 })).data;
+    assert.deepEqual(byUri.results.map((e) => e.id).sort(), [m1.id, m2.id].sort());
+
+    const byVer = (await recallIn(sA, { query: "retainer", source: { uri: "docs/engagement-letter.pdf", version: "v4" }, limit: 10 })).data;
+    assert.deepEqual(byVer.results.map((e) => e.id), [m2.id]);
+  });
+
+  await test("recall filters: agent", async () => {
+    const r = (await recallIn(sA, { query: "retainer", agent: "agent-beta", limit: 10 })).data;
+    assert.deepEqual(r.results.map((e) => e.id).sort(), [m3.id, m4.id].sort());
+  });
+
+  await test("recall filters: created_after and created_before", async () => {
+    const after = (await recallIn(sA, { query: "retainer", created_after: midTime, limit: 10 })).data;
+    assert.ok(!after.results.some((e) => e.id === m1.id));
+    assert.ok(after.results.some((e) => e.id === m2.id));
+
+    const before = (await recallIn(sA, { query: "retainer", created_before: new Date(midTime).toISOString(), limit: 10 })).data;
+    assert.deepEqual(before.results.map((e) => e.id), [m1.id]);
+  });
+
+  await test("recall filters: stale true and false", async () => {
+    const noStale = (await recallIn(sA, { query: "retainer", stale: false, limit: 10 })).data;
+    assert.ok(!noStale.results.some((e) => e.id === m1.id));
+    assert.ok(noStale.results.some((e) => e.id === m2.id));
+
+    const onlyStale = (await recallIn(sA, { query: "retainer", stale: true, limit: 10 })).data;
+    assert.deepEqual(onlyStale.results.map((e) => e.id), [m1.id]);
+  });
+
+  await test("recall filters: simple metadata equality", async () => {
+    const decisions = (await recallIn(sA, { query: "retainer", metadata: { kind: "decision", trust: "sourced" }, limit: 10 })).data;
+    assert.deepEqual(decisions.results.map((e) => e.id).sort(), [m1.id, m2.id].sort());
+
+    const unverified = (await recallIn(sA, { query: "retainer", metadata: { trust: "unverified" }, limit: 10 })).data;
+    assert.deepEqual(unverified.results.map((e) => e.id), [m4.id]);
+  });
+
+  await test("recall filters: combinations and filter-only recall", async () => {
+    const combo = (await recallIn(sA, {
+      query: "retainer",
+      source: "docs/engagement-letter.pdf",
+      agent: "agent-alpha",
+      stale: false,
+      created_after: midTime,
+      metadata: { kind: "decision" },
+      limit: 10,
+    })).data;
+    assert.deepEqual(combo.results.map((e) => e.id), [m2.id]);
+
+    const filterOnly = (await recallIn(sA, {
+      query: "",
+      source: { uri: "docs/engagement-letter.pdf", version: "v4" },
+      stale: false,
+    })).data;
+    assert.deepEqual(filterOnly.results.map((e) => e.id), [m2.id]);
+  });
+
+  await test("recall filters: invalid filter returns 400", async () => {
+    assert.equal((await recallIn(sA, { query: "retainer", created_after: "not-a-date" })).status, 400);
+    assert.equal((await recallIn(sA, { query: "retainer", stale: "nope" })).status, 400);
+    assert.equal((await recallIn(sA, { query: "retainer", metadata: ["bad"] })).status, 400);
+  });
+
+  await test("recall filters: MCP memory_recall exposes and applies filters", async () => {
+    const mcp = async (method, params = {}) =>
+      (await fetch(`${BASE}/mcp/${sp}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${sA.token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      })).json();
+
+    const tools = (await mcp("tools/list")).result.tools;
+    const recallTool = tools.find((t) => t.name === "memory_recall");
+    for (const key of ["source", "agent", "created_after", "created_before", "stale", "metadata", "limit"]) {
+      assert.ok(key in recallTool.inputSchema.properties, `MCP memory_recall schema has ${key}`);
+    }
+
+    const res = await mcp("tools/call", {
+      name: "memory_recall",
+      arguments: {
+        query: "retainer",
+        source: { uri: "docs/engagement-letter.pdf", version: "v4" },
+        agent: "agent-alpha",
+        stale: false,
+        metadata: { kind: "decision" },
+      },
+    });
+    assert.equal(res.result.isError, false);
+    const parsed = JSON.parse(res.result.content[0].text);
+    assert.deepEqual(parsed.results.map((e) => e.id), [m2.id]);
+  });
+
+  await api("DELETE", `/spaces/${sp}?confirm=${sp}`, undefined, spAdmin);
+}
+
 console.log(`\n${passed} passed (demos ${firstDemo}, ${demo})`);

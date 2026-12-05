@@ -10,7 +10,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node test/e2e.mjs",
-    "test:unit": "esbuild src/judge.ts --format=esm --outfile=.build/judge.mjs --log-level=warning && node test/judge.test.mjs",
+    "test:unit": "esbuild src/judge.ts --format=esm --outfile=.build/judge.mjs --log-level=warning && esbuild src/recall-filters.ts --format=esm --outfile=.build/recall-filters.mjs --log-level=warning && node test/judge.test.mjs && node test/recall-filters.test.mjs",
     "eval": "node eval/score.mjs",
     "dev:offline": "node scripts/offline-config.mjs && wrangler dev -c .wrangler.offline.jsonc",
     "ci": "npm run typecheck && npm run test:unit && bash scripts/ci.sh"

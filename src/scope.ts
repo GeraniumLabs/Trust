@@ -3,7 +3,8 @@
 // history, sources with content hashes, derivation links, and recall receipts.
 
 import { DurableObject } from "cloudflare:workers";
-import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
+import type { Corroboration, Derivation, Entry, RecallFilters, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
+import { matchesRecallFilters, normalizeRecallFilters } from "./recall-filters";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TTL_MS = 60 * 60 * 1000;
@@ -654,15 +655,18 @@ export class Scope extends DurableObject<ScopeEnv> {
     return Number(this.ctx.storage.sql.exec(`SELECT COUNT(*) AS n FROM entries`).one().n);
   }
 
-  async recall(query: string, session: string, step: number, limit = 5) {
+  async recall(query: string, session: string, step: number, limit = 5, rawFilters?: RecallFilters) {
     this.init();
+    const parsed = normalizeRecallFilters(rawFilters);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const filters = parsed.filters;
     const sql = this.ctx.storage.sql;
     const words = (query.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 2);
     let ids: { id: string; score: number }[] = [];
     if (words.length && this.fts) {
       try {
         ids = sql
-          .exec(`SELECT id, bm25(entries_fts) AS score FROM entries_fts WHERE entries_fts MATCH ? ORDER BY score LIMIT 50`, words.join(" OR "))
+          .exec(`SELECT id, bm25(entries_fts) AS score FROM entries_fts WHERE entries_fts MATCH ? ORDER BY score LIMIT ?`, words.join(" OR "), filters ? 500 : 50)
           .toArray()
           .map((r: any) => ({ id: r.id as string, score: -Number(r.score) }));
       } catch {
@@ -675,9 +679,12 @@ export class Scope extends DurableObject<ScopeEnv> {
         .map((r) => ({ id: r.id as string, score: words.filter((w) => `${r.title} ${r.body}`.toLowerCase().includes(w)).length }))
         .filter((r) => r.score > 0);
     }
+    if (!words.length && filters) {
+      ids = (sql.exec(`SELECT id FROM entries`).toArray() as any[]).map((r) => ({ id: r.id as string, score: 0 }));
+    }
     const ranked = ids
       .map((r) => ({ e: this.get(r.id)!, score: r.score }))
-      .filter((r) => r.e && r.e.status !== "quarantined" && r.e.status !== "retracted")
+      .filter((r) => r.e && r.e.status !== "quarantined" && r.e.status !== "retracted" && matchesRecallFilters(r.e, filters))
       .sort((a, b) =>
         TRUST_WEIGHT[b.e.trust] - (STATUS_PENALTY[b.e.status] ?? 0) - (TRUST_WEIGHT[a.e.trust] - (STATUS_PENALTY[a.e.status] ?? 0)) ||
         b.score - a.score || b.e.updated_at - a.e.updated_at)

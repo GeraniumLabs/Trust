@@ -88,3 +88,21 @@ export interface SessionInfo {
   status: "active" | "paused" | "ended";
   started_at: number;
 }
+
+export interface SourceFilter {
+  uri?: string;
+  id?: string;
+  version?: string;
+  hash?: string;
+}
+
+export type MetadataValue = string | number | boolean;
+
+export interface RecallFilters {
+  source?: string | SourceFilter;
+  agent?: string;
+  created_after?: number | string;
+  created_before?: number | string;
+  stale?: boolean;
+  metadata?: Record<string, MetadataValue>;
+}

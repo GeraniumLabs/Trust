@@ -4,6 +4,7 @@
 import { Registry, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
+import { normalizeRecallFilters, pickRecallFilters } from "./recall-filters";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
 
 export { Registry, Scope };
@@ -382,10 +383,19 @@ const handler = {
           const auth = await reg.authorize(sid, target, "read");
           if (!auth.ok) return fail(auth.reason!, 403);
           const step = Number(body.step ?? 0);
-          const own = await scopeStub(target).recall(body.query ?? "", sid, step, 5);
+          const rawLimit = body.limit;
+          if (rawLimit !== undefined && (typeof rawLimit !== "number" || !Number.isFinite(rawLimit) || rawLimit < 1)) {
+            return fail("limit must be a positive number", 400);
+          }
+          const limit = rawLimit !== undefined ? Math.min(50, Math.floor(rawLimit)) : 5;
+          const rawFilters = pickRecallFilters(body);
+          const parsed = normalizeRecallFilters(rawFilters);
+          if (!parsed.ok) return fail(parsed.error, 400);
+          const own = await scopeStub(target).recall(body.query ?? "", sid, step, limit, rawFilters);
           let advisory: any[] = [];
           if (precedent && target !== precedent) {
-            advisory = (await scopeStub(precedent).recall(body.query ?? "", sid, step, 3)).map((e) => ({ ...e, advisory: true }));
+            const advLimit = rawLimit !== undefined ? Math.min(limit, 3) : 3;
+            advisory = (await scopeStub(precedent).recall(body.query ?? "", sid, step, advLimit, rawFilters)).map((e) => ({ ...e, advisory: true }));
           }
           return json({ scope: target, results: [...own, ...advisory] });
         }
@@ -585,8 +595,40 @@ export default handler;
 const MCP_TOOLS = [
   {
     name: "memory_recall",
-    description: "Recall memories relevant to a query from this session's scope, plus advisory firm precedent. Every result carries its sources and origin.",
-    inputSchema: { type: "object", properties: { query: { type: "string" }, step: { type: "number" } }, required: ["query"] },
+    description: "Recall memories relevant to a query from this session's scope, plus advisory firm precedent. Every result carries its sources and origin. Optional filters narrow by source document (and optional version), agent, time range, stale status, or entry metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        step: { type: "number" },
+        limit: { type: "number", description: "Maximum results from the target scope (default 5, max 50)." },
+        source: {
+          oneOf: [
+            { type: "string" },
+            {
+              type: "object",
+              properties: {
+                uri: { type: "string" },
+                id: { type: "string" },
+                version: { type: "string" },
+                hash: { type: "string" },
+              },
+            },
+          ],
+          description: "Filter by source document URI/id, optionally with version/hash.",
+        },
+        agent: { type: "string", description: "Filter by originating agent name." },
+        created_after: { oneOf: [{ type: "number" }, { type: "string" }], description: "Filter to memories created at or after this timestamp (epoch ms or ISO 8601)." },
+        created_before: { oneOf: [{ type: "number" }, { type: "string" }], description: "Filter to memories created at or before this timestamp (epoch ms or ISO 8601)." },
+        stale: { type: "boolean", description: "If false, exclude stale memories; if true, return only stale memories." },
+        metadata: {
+          type: "object",
+          additionalProperties: { type: ["string", "number", "boolean"] },
+          description: "Filter by exact equality on entry metadata fields (kind, trust, derivation, status, version, supervisor, session, agent, step).",
+        },
+      },
+      required: ["query"],
+    },
   },
   {
     name: "memory_remember",
@@ -660,7 +702,7 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
   };
   let out: { status: number; data: any };
   switch (msg.params?.name) {
-    case "memory_recall": out = await call("POST", "/recall", { session, query: a.query, step: a.step ?? 0 }); break;
+    case "memory_recall": out = await call("POST", "/recall", { session, query: a.query, step: a.step ?? 0, ...(a.limit !== undefined ? { limit: a.limit } : {}), ...(pickRecallFilters(a) ?? {}) }); break;
     case "memory_remember": out = await call("POST", "/remember", { session, scope: sess.scope, ...a }); break;
     case "memory_relate": out = await call("POST", "/relate", { session, scope: sess.scope, entry: a.entry, other: a.other, relation: a.relation, note: a.note }); break;
     case "memory_retract": out = await call("POST", "/retract", { session, scope: sess.scope, entry: a.entry, reason: a.reason }); break;
