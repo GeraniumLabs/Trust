@@ -3,7 +3,7 @@
 // history, sources with content hashes, derivation links, and recall receipts.
 
 import { DurableObject } from "cloudflare:workers";
-import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
+import type { Corroboration, Derivation, Entry, RecallFilters, RememberInput, SourceChangedOptions, SourceRef, Status, TrustTier, UnsureNote } from "./types";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TTL_MS = 60 * 60 * 1000;
@@ -433,19 +433,27 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // ---------- staleness ----------
   // A cited source moved past the version the agent saw: flag what it taught, transitively.
-  async sourceChanged(uri: string, newHash: string, actor: string) {
+  async sourceChanged(uri: string, newHash: string, actor: string, opts: SourceChangedOptions = {}) {
     this.init();
     const sql = this.ctx.storage.sql;
-    const direct = sql
-      .exec(`SELECT DISTINCT es.entry AS id FROM entry_sources es JOIN sources s ON s.id = es.source WHERE s.uri = ? AND IFNULL(s.hash, '') != ?`, uri, newHash)
-      .toArray()
-      .map((r: any) => r.id as string);
+    const directRows = opts.prefix
+      ? (sql.exec(`SELECT DISTINCT es.entry AS id, s.uri AS uri, s.hash AS hash FROM entry_sources es JOIN sources s ON s.id = es.source`).toArray() as any[])
+          .filter((r) => (r.uri === uri || r.uri.startsWith(`${uri}#`) || r.uri.startsWith(`${uri}/`) || ((uri.endsWith("#") || uri.endsWith("/")) && r.uri.startsWith(uri))) && (r.hash ?? "") !== newHash)
+      : (sql.exec(`SELECT DISTINCT es.entry AS id FROM entry_sources es JOIN sources s ON s.id = es.source WHERE s.uri = ? AND IFNULL(s.hash, '') != ?`, uri, newHash).toArray() as any[]);
+    const direct = [...new Set(directRows.map((r) => r.id as string))];
     const affected = this.descendants(direct).filter((id) => {
       const st = (sql.exec(`SELECT status FROM entries WHERE id = ?`, id).toArray()[0] as any)?.status;
       return st === "active" || st === "contested";
     });
-    const changed = this.setStatus(affected, "stale", actor, `source changed: ${uri} is now ${newHash}`);
-    return { source: uri, newHash, direct, flagged: changed, recalledBy: this.sessionsThatRecalled(changed) };
+    const symbolIdx = uri.indexOf("#");
+    const symbol = symbolIdx >= 0 ? uri.slice(symbolIdx + 1) : null;
+    const reason = opts.reason ?? (
+      opts.commit
+        ? (symbol ? `${symbol} changed in ${opts.commit} (${uri} is now ${newHash})` : `source changed: ${uri} changed in ${opts.commit} (now ${newHash})`)
+        : (symbol ? `source changed: ${symbol} (${uri}) is now ${newHash}` : `source changed: ${uri} is now ${newHash}`)
+    );
+    const changed = this.setStatus(affected, "stale", actor, reason);
+    return { source: uri, newHash, reason, direct, flagged: changed, recalledBy: this.sessionsThatRecalled(changed) };
   }
 
   // Re-verify after a person or agent checks the memory against the new source version.
@@ -654,26 +662,54 @@ export class Scope extends DurableObject<ScopeEnv> {
     return Number(this.ctx.storage.sql.exec(`SELECT COUNT(*) AS n FROM entries`).one().n);
   }
 
-  async recall(query: string, session: string, step: number, limit = 5) {
+  async recall(query: string, session: string, step: number, limit = 5, filters?: RecallFilters) {
     this.init();
     const sql = this.ctx.storage.sql;
     const words = (query.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 2);
+    const hasSourceFilter = Boolean(filters?.source || filters?.source_prefix);
     let ids: { id: string; score: number }[] = [];
-    if (words.length && this.fts) {
-      try {
-        ids = sql
-          .exec(`SELECT id, bm25(entries_fts) AS score FROM entries_fts WHERE entries_fts MATCH ? ORDER BY score LIMIT 50`, words.join(" OR "))
-          .toArray()
-          .map((r: any) => ({ id: r.id as string, score: -Number(r.score) }));
-      } catch {
-        ids = [];
+    if (hasSourceFilter) {
+      const rows = sql
+        .exec(`SELECT es.entry AS id, s.uri AS uri FROM entry_sources es JOIN sources s ON s.id = es.source`)
+        .toArray() as any[];
+      const byEntry = new Map<string, string[]>();
+      for (const r of rows) {
+        const list = byEntry.get(r.id) ?? [];
+        list.push(r.uri);
+        byEntry.set(r.id, list);
       }
-    }
-    if (!ids.length && words.length) {
-      const all = sql.exec(`SELECT id, title, body FROM entries`).toArray() as any[];
-      ids = all
-        .map((r) => ({ id: r.id as string, score: words.filter((w) => `${r.title} ${r.body}`.toLowerCase().includes(w)).length }))
-        .filter((r) => r.score > 0);
+      const matchedIds: string[] = [];
+      for (const [id, uris] of byEntry) {
+        if (filters?.source && !uris.some((u) => u === filters.source)) continue;
+        if (filters?.source_prefix && !uris.some((u) => u.startsWith(filters.source_prefix!))) continue;
+        matchedIds.push(id);
+      }
+      if (!words.length) {
+        ids = matchedIds.map((id) => ({ id, score: 1 }));
+      } else if (matchedIds.length) {
+        const marks = matchedIds.map(() => "?").join(",");
+        const entries = sql.exec(`SELECT id, title, body FROM entries WHERE id IN (${marks})`, ...matchedIds).toArray() as any[];
+        ids = entries
+          .map((r) => ({ id: r.id as string, score: words.filter((w) => `${r.title} ${r.body}`.toLowerCase().includes(w)).length }))
+          .filter((r) => r.score > 0);
+      }
+    } else {
+      if (words.length && this.fts) {
+        try {
+          ids = sql
+            .exec(`SELECT id, bm25(entries_fts) AS score FROM entries_fts WHERE entries_fts MATCH ? ORDER BY score LIMIT 50`, words.join(" OR "))
+            .toArray()
+            .map((r: any) => ({ id: r.id as string, score: -Number(r.score) }));
+        } catch {
+          ids = [];
+        }
+      }
+      if (!ids.length && words.length) {
+        const all = sql.exec(`SELECT id, title, body FROM entries`).toArray() as any[];
+        ids = all
+          .map((r) => ({ id: r.id as string, score: words.filter((w) => `${r.title} ${r.body}`.toLowerCase().includes(w)).length }))
+          .filter((r) => r.score > 0);
+      }
     }
     const ranked = ids
       .map((r) => ({ e: this.get(r.id)!, score: r.score }))

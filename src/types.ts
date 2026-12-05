@@ -5,9 +5,20 @@ export type Status = "active" | "contested" | "stale" | "superseded" | "quaranti
 export type Derivation = "observed" | "inferred" | "stated" | "imported" | "promoted";
 
 export interface SourceRef {
-  uri: string; // e.g. "northwind/billing/round.ts", "ci-note://883", "https://..."
-  hash?: string; // content hash or commit the agent actually saw
-  kind?: string; // file | log | doc | url | note | matter
+  uri: string; // e.g. "northwind/billing/round.ts", "code://<repo>/<path>#<scip-symbol>", "ci-note://883", "https://..."
+  hash?: string; // content hash, symbol body hash, or commit the agent actually saw
+  kind?: string; // file | symbol | code | log | doc | url | note | matter
+}
+
+export interface RecallFilters {
+  source?: string; // exact source URI match
+  source_prefix?: string; // source URI prefix match (e.g. "code://<repo>/<path>")
+}
+
+export interface SourceChangedOptions {
+  prefix?: boolean; // when true, also match symbol/child URIs under uri (# or / boundary)
+  commit?: string; // commit SHA included in the stale reason
+  reason?: string; // explicit stale reason override
 }
 
 export interface Origin {

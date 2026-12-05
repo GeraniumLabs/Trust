@@ -3,7 +3,7 @@
 
 import { Registry, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
-import type { SourceRef, Derivation } from "./types";
+import type { SourceRef, Derivation, RecallFilters } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
 
 export { Registry, Scope };
@@ -382,10 +382,17 @@ const handler = {
           const auth = await reg.authorize(sid, target, "read");
           if (!auth.ok) return fail(auth.reason!, 403);
           const step = Number(body.step ?? 0);
-          const own = await scopeStub(target).recall(body.query ?? "", sid, step, 5);
+          const limit = Number(body.limit ?? 5);
+          const filters: RecallFilters = {
+            ...(body.filters ?? {}),
+            ...(body.source !== undefined ? { source: body.source } : {}),
+            ...(body.source_prefix !== undefined ? { source_prefix: body.source_prefix } : {}),
+          };
+          const hasFilters = filters.source !== undefined || filters.source_prefix !== undefined;
+          const own = await scopeStub(target).recall(body.query ?? "", sid, step, limit, hasFilters ? filters : undefined);
           let advisory: any[] = [];
           if (precedent && target !== precedent) {
-            advisory = (await scopeStub(precedent).recall(body.query ?? "", sid, step, 3)).map((e) => ({ ...e, advisory: true }));
+            advisory = (await scopeStub(precedent).recall(body.query ?? "", sid, step, 3, hasFilters ? filters : undefined)).map((e) => ({ ...e, advisory: true }));
           }
           return json({ scope: target, results: [...own, ...advisory] });
         }
@@ -485,9 +492,14 @@ const handler = {
 
         case "source-changed": {
           { const denied = needAdmin(); if (denied) return denied; }
-          const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch");
+          const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch", {
+            prefix: body.prefix,
+            commit: body.commit,
+            reason: body.reason,
+          });
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
-          await reg.logEvent("source-watch", "source_changed", body.scope, "ok", `${body.uri} -> ${body.hash}: flagged ${out.flagged.join(", ") || "nothing"}`);
+          const commitSuffix = body.commit ? ` (${body.commit})` : "";
+          await reg.logEvent("source-watch", "source_changed", body.scope, "ok", `${body.uri} -> ${body.hash}${commitSuffix}: flagged ${out.flagged.join(", ") || "nothing"}`);
           return json({ ...out, changes: influenced(out.recalledBy, await reg.changesFor(sessions)) });
         }
 
@@ -586,7 +598,16 @@ const MCP_TOOLS = [
   {
     name: "memory_recall",
     description: "Recall memories relevant to a query from this session's scope, plus advisory firm precedent. Every result carries its sources and origin.",
-    inputSchema: { type: "object", properties: { query: { type: "string" }, step: { type: "number" } }, required: ["query"] },
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        step: { type: "number" },
+        source: { type: "string", description: "Filter to memories citing this exact source URI" },
+        source_prefix: { type: "string", description: "Filter to memories citing a source URI with this prefix (e.g. code://<repo>/<path>)" },
+      },
+      required: ["query"],
+    },
   },
   {
     name: "memory_remember",
@@ -660,7 +681,14 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
   };
   let out: { status: number; data: any };
   switch (msg.params?.name) {
-    case "memory_recall": out = await call("POST", "/recall", { session, query: a.query, step: a.step ?? 0 }); break;
+    case "memory_recall": out = await call("POST", "/recall", {
+      session,
+      query: a.query,
+      step: a.step ?? 0,
+      ...(a.source !== undefined ? { source: a.source } : {}),
+      ...(a.source_prefix !== undefined ? { source_prefix: a.source_prefix } : {}),
+      ...(a.filters !== undefined ? { filters: a.filters } : {}),
+    }); break;
     case "memory_remember": out = await call("POST", "/remember", { session, scope: sess.scope, ...a }); break;
     case "memory_relate": out = await call("POST", "/relate", { session, scope: sess.scope, entry: a.entry, other: a.other, relation: a.relation, note: a.note }); break;
     case "memory_retract": out = await call("POST", "/retract", { session, scope: sess.scope, entry: a.entry, reason: a.reason }); break;

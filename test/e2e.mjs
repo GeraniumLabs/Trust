@@ -237,6 +237,8 @@ await test("agents use the same memory over MCP, with the same rules", async () 
   assert.equal(entry.origin.session, s2.id, "origin from the MCP session");
   const rec = await mcp("tools/call", { name: "memory_recall", arguments: { query: "discount enterprise terms" } });
   assert.ok(!rec.result.content[0].text.includes("18%"), "MCP recall can't see Northwind");
+  const recByPrefix = await mcp("tools/call", { name: "memory_recall", arguments: { query: "webhook", source_prefix: "contoso/" } });
+  assert.ok(JSON.parse(recByPrefix.result.content[0].text).results.some((r) => r.id === entry.id), "MCP recall filters by source_prefix");
 });
 
 await test("a new wall pauses the live session on its next call", async () => {
@@ -758,6 +760,79 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     const head2 = await ex("?format=json");
     assert.ok(head2.changes.some((c) => c.session === sess.id && c.ref === "PR-9"), "recorded changes are in the space part");
     assert.equal((await api("GET", `/spaces/${space}/export/nope?format=json`, undefined, spaceAdmin)).status, 404);
+  });
+
+  await test("code symbol sources: symbol-level stale, file-level stale, no stale on sibling symbol, and recall by source prefix", async () => {
+    const symA = "code://acme/app/src/billing.ts#scip-typescript npm acme 1.0 src/`billing.ts`/roundHalfEven().";
+    const symB = "code://acme/app/src/billing.ts#scip-typescript npm acme 1.0 src/`billing.ts`/formatCents().";
+    const fileUri = "code://acme/app/src/billing.ts";
+    const authSym = "code://acme/app/src/auth.ts#scip-typescript npm acme 1.0 src/`auth.ts`/verifyToken().";
+
+    const mSymA = (await api("POST", `/spaces/${space}/remember`, {
+      title: "roundHalfEven uses banker rounding",
+      body: "Billing roundHalfEven rounds 0.5 to the nearest even integer.",
+      sources: [{ uri: symA, hash: "sym-hash-a1", kind: "symbol" }],
+    }, sess.token)).data;
+    const mSymB = (await api("POST", `/spaces/${space}/remember`, {
+      title: "formatCents pads two decimals",
+      body: "Billing formatCents formats integer cents as USD strings.",
+      sources: [{ uri: symB, hash: "sym-hash-b1", kind: "symbol" }],
+    }, sess.token)).data;
+    const mFile = (await api("POST", `/spaces/${space}/remember`, {
+      title: "Billing module owns currency math",
+      body: "All currency math lives in src/billing.ts.",
+      sources: [{ uri: fileUri, hash: "file-hash-1", kind: "file" }],
+    }, sess.token)).data;
+    const mAuth = (await api("POST", `/spaces/${space}/remember`, {
+      title: "verifyToken checks HMAC expiry",
+      body: "Auth verifyToken rejects tokens past exp.",
+      sources: [{ uri: authSym, hash: "auth-hash-1", kind: "symbol" }],
+    }, sess.token)).data;
+
+    // 1. Recall by exact source URI and by source_prefix (with and without query, plus MCP)
+    const byExact = (await api("POST", `/spaces/${space}/recall`, { query: "rounding", source: symA }, sess.token)).data.results;
+    assert.deepEqual(byExact.map((x) => x.id), [mSymA.id]);
+
+    const byPrefix = (await api("POST", `/spaces/${space}/recall`, { query: "", source_prefix: fileUri }, sess.token)).data.results;
+    assert.deepEqual(byPrefix.map((x) => x.id).sort(), [mFile.id, mSymA.id, mSymB.id].sort());
+    assert.ok(!byPrefix.some((x) => x.id === mAuth.id), "prefix filter excludes other files");
+
+    const byPrefixWithFiltersObj = (await api("POST", `/spaces/${space}/recall`, { query: "verifyToken", filters: { source_prefix: "code://acme/app/src/auth.ts" } }, sess.token)).data.results;
+    assert.deepEqual(byPrefixWithFiltersObj.map((x) => x.id), [mAuth.id]);
+
+    // 2. Symbol-level source-changed: only symA goes stale; sibling symB and file-level stay active; reason names symbol + commit
+    const symChanged = (await api("POST", `/spaces/${space}/source-changed`, {
+      scope: "mergery",
+      uri: symA,
+      hash: "sym-hash-a2",
+      commit: "deadbeef",
+    }, spaceAdmin)).data;
+    assert.deepEqual(symChanged.flagged, [mSymA.id]);
+    const histSymA = (await api("GET", `/spaces/${space}/history/mergery/${mSymA.id}`, undefined, spaceAdmin)).data;
+    assert.equal(histSymA.at(-1).status, "stale");
+    assert.ok(histSymA.at(-1).note.includes("roundHalfEven().") && histSymA.at(-1).note.includes("deadbeef"), "stale reason names symbol and commit");
+    assert.equal((await api("GET", `/spaces/${space}/why/mergery/${mSymB.id}`, undefined, spaceAdmin)).data.entry.status, "active", "sibling symbol stays active");
+    assert.equal((await api("GET", `/spaces/${space}/why/mergery/${mFile.id}`, undefined, spaceAdmin)).data.entry.status, "active", "file-level memory stays active on symbol change");
+
+    // 3. File-level source-changed on file URI: file memory goes stale; sibling symbol stays active
+    const fileChanged = (await api("POST", `/spaces/${space}/source-changed`, {
+      scope: "mergery",
+      uri: fileUri,
+      hash: "file-hash-2",
+      commit: "cafebabe",
+    }, spaceAdmin)).data;
+    assert.deepEqual(fileChanged.flagged, [mFile.id]);
+    assert.equal((await api("GET", `/spaces/${space}/why/mergery/${mSymB.id}`, undefined, spaceAdmin)).data.entry.status, "active", "sibling symbol still active on file-uri change without prefix");
+
+    // 4. Whole-file prefix source-changed: remaining sibling symbol also goes stale
+    const prefixChanged = (await api("POST", `/spaces/${space}/source-changed`, {
+      scope: "mergery",
+      uri: fileUri,
+      hash: "file-hash-3",
+      prefix: true,
+      commit: "feedface",
+    }, spaceAdmin)).data;
+    assert.deepEqual(prefixChanged.flagged, [mSymB.id]);
   });
 
   await test("deleting a space needs confirmation and removes everything", async () => {
