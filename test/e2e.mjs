@@ -555,6 +555,13 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.equal((await as(forged, "GET", "/me")).status, 401);
     assert.equal((await as(`${name}=${body}.AAAA`, "GET", "/me")).status, 401);
   });
+
+  await test("malformed space requests don't count against the creation limit", async () => {
+    const someone = await signIn(`quota-${Math.floor(Math.random() * 1e9)}`);
+    // More bad requests than one person's daily allowance (TRUST_SPACES_PER_USER, 20 by default).
+    for (let i = 0; i < 21; i++) assert.equal((await as(someone, "POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
+    assert.equal((await as(someone, "POST", "/spaces", def)).status, 200, "a valid request still goes through");
+  });
 }
 
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
