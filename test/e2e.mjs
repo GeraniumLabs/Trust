@@ -557,6 +557,19 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
   });
 }
 
+// ---------- de-identify: client names with punctuation are matched literally ----------
+await test("promote strips client names like C++ Corp and Acme.io, literally", async () => {
+  const def = { name: "Punctuated", scopes: [{ id: "cpp", kind: "matter", client: "C++ Corp" }, { id: "acme", kind: "matter", client: "Acme.io" }, { id: "firm", kind: "precedent" }] };
+  const made = (await api("POST", "/spaces", def)).data;
+  const s = (await api("POST", `/spaces/${made.space}/sessions`, { scope: "cpp", agent: "intake", supervisor: "Avery" }, made.adminToken)).data;
+  const e = (await api("POST", `/spaces/${made.space}/remember`, { title: "C++ Corp's invoices", body: "C++ Corp pays late. Acme.io pays on time; AcmeXio is someone else.", sources: [{ uri: "cpp/ar.md", hash: "c1" }] }, s.token)).data;
+  const r = await api("POST", `/spaces/${made.space}/promote`, { scope: "cpp", entry: e.id }, made.adminToken);
+  assert.equal(r.status, 200, "a name with regex characters doesn't break promote");
+  assert.equal(r.data.title, "the client's invoices");
+  assert.ok(!r.data.proposed.includes("C++ Corp") && !r.data.proposed.includes("Acme.io"), "both names stripped");
+  assert.ok(r.data.proposed.includes("AcmeXio"), "the dot in Acme.io is not a wildcard");
+});
+
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
 {
   const def = { name: "Erase", scopes: [{ id: "client-a", kind: "matter", client: "Acme" }, { id: "client-b", kind: "matter", client: "Globex" }, { id: "firm", kind: "precedent" }] };

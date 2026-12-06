@@ -59,7 +59,10 @@ function deidentify(text: string, clients: string[]) {
   const removed: string[] = [];
   let out = text;
   for (const c of clients.filter(Boolean)) {
-    const re = new RegExp(`\\b${c}(['’]s)?\\b`, "gi");
+    // Escape the name, and use lookarounds instead of \b, which misfires on names that start or
+    // end in punctuation ("C++ Corp", ".io").
+    const name = c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${name}(['’]s)?(?![\\p{L}\\p{N}_])`, "giu");
     out = out.replace(re, (m) => {
       removed.push(m);
       return m.toLowerCase().endsWith("s") && /['’]s$/i.test(m) ? "the client's" : "the client";
