@@ -240,8 +240,12 @@ await test("agents use the same memory over MCP, with the same rules", async () 
 });
 
 await test("a new wall pauses the live session on its next call", async () => {
+  const done = (await post("/sessions", { scope: "northwind", agent: "finished", supervisor: "Avery" })).data;
+  assert.equal((await api("POST", `/demo/${demo}/sessions/${done.id}/end`, {}, admin)).data.status, "ended");
   const w = (await post("/walls", { supervisor: "Avery", scope: "northwind", reason: "Avery joined Contoso work" })).data;
   assert.deepEqual(w.paused, [s1.id]);
+  const after = (await get("/activity")).data.sessions;
+  assert.equal(after.find((x) => x.id === done.id).status, "ended", "a wall leaves an ended session ended");
   const r = await post("/recall", { session: s1.id, query: "rounding" });
   assert.equal(r.status, 403);
   const again = await post("/sessions", { scope: "northwind", agent: "claude-code", supervisor: "Avery" });
