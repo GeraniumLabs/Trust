@@ -226,6 +226,15 @@ await test("export produces an OKF-style bundle", async () => {
   assert.ok(b.files.some((x) => x.path === "log.md") && b.files.some((x) => x.path === "index.md"));
 });
 
+await test("export quotes kinds, so a newline can't add front matter keys", async () => {
+  const odd = (await remember(s2, "contoso", { title: "Odd kind", body: "Contoso ledger exports use semicolons.", kind: "learning\nstatus: reviewed", sources: [{ uri: "contoso/ledger.md", hash: "k1", kind: "file\ninjected: yes" }] })).data;
+  const f = (await get("/export/contoso")).data.files.find((x) => x.path === `entries/${odd.id}.md`);
+  assert.ok(f.content.includes('type: "learning\\nstatus: reviewed"'), "entry kind is quoted");
+  assert.ok(f.content.includes('kind: "file\\ninjected: yes"'), "source kind is quoted");
+  assert.doesNotMatch(f.content, /^status: reviewed$/m);
+  assert.doesNotMatch(f.content, /^injected:/m);
+});
+
 await test("agents use the same memory over MCP, with the same rules", async () => {
   const mcp = async (method, params, id = 1) => (await fetch(`${BASE}/mcp/${demo}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[s2.id]}` }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
   const init = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } });
