@@ -482,7 +482,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       const e = this.get(r.id)!;
       const fm = [
         "---",
-        `type: ${e.kind}`,
+        `type: ${y(e.kind)}`,
         `id: ${e.id}`,
         `title: ${y(e.title)}`,
         `status: ${e.status}`,
@@ -494,7 +494,7 @@ export class Scope extends DurableObject<ScopeEnv> {
         `  step: ${e.origin.step}`,
         `  supervisor: ${y(e.origin.supervisor)}`,
         `  sources:`,
-        ...e.sources.map((s) => `    - { uri: ${y(s.uri)}, hash: ${y(s.hash)}, kind: ${s.kind} }`),
+        ...e.sources.map((s) => `    - { uri: ${y(s.uri)}, hash: ${y(s.hash)}, kind: ${y(s.kind)} }`),
         `  parents: ${y(e.parents)}`,
         `lifecycle:`,
         `  version: ${e.version}`,
