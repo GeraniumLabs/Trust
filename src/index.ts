@@ -494,6 +494,8 @@ const handler = {
 
         case "source-changed": {
           { const denied = needAdmin(); if (denied) return denied; }
+          // Without both, nothing can be compared and the call would flag nothing yet answer 200.
+          if (typeof body.uri !== "string" || !body.uri || typeof body.hash !== "string" || !body.hash) return fail("source-changed needs a uri and the new hash", 400);
           const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch");
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
           await reg.logEvent("source-watch", "source_changed", body.scope, "ok", `${body.uri} -> ${body.hash}: flagged ${out.flagged.join(", ") || "nothing"}`);
