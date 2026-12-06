@@ -189,12 +189,10 @@ const handler = {
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST" && env.TRUST_DISABLE_DEMO === "1") {
         return fail("Not found", 404);
       }
-      if ((parts[1] === "demo" || parts[1] === "spaces") && parts.length === 2 && req.method === "POST") {
-        const limited = await creationLimit(req, env, parts[1] === "spaces" ? user : null);
-        if (limited) return limited;
-      }
       // POST /api/demo -> a throwaway demo space (an hour, capped).
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST") {
+        const limited = await creationLimit(req, env, null);
+        if (limited) return limited;
         const id = crypto.randomUUID().slice(0, 8);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const { adminToken } = await reg.setup(DEMO_SCOPES);
@@ -207,6 +205,10 @@ const handler = {
         if (!defs.length || defs.length > 50) return fail("a space needs 1 to 50 scopes", 400);
         if (new Set(defs.map((d: ScopeDef) => d.id)).size !== defs.length) return fail("scope ids must be unique", 400);
         if (defs.filter((d: ScopeDef) => d.kind === "precedent").length > 1) return fail("a space has at most one precedent scope", 400);
+        // Count against the creation limits only once the request is valid, so a malformed POST
+        // doesn't use up a visitor's (or the server's) quota.
+        const limited = await creationLimit(req, env, user);
+        if (limited) return limited;
         const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const name = body.name ? String(body.name).slice(0, 120) : undefined;
