@@ -136,14 +136,21 @@ export class Scope extends DurableObject<ScopeEnv> {
   // ---------- writes ----------
 
   async remember(prefix: string, input: RememberInput): Promise<Entry> {
+    if (input.derivation && input.derivation !== "observed" && input.derivation !== "inferred" && input.derivation !== "stated") {
+      throw new Error("Rejected: derivation must be observed, inferred, or stated");
+    }
+    return this.rememberInternal(prefix, input, false);
+  }
+
+  private async rememberInternal(prefix: string, input: RememberInput, promoted = false): Promise<Entry> {
     this.init();
     if (!input.origin?.session || !input.origin?.agent) throw new Error("Rejected: a memory needs an origin");
     if (!input.title?.trim() || !input.body?.trim()) throw new Error("Rejected: title and body are required");
     const sql = this.ctx.storage.sql;
     const parents = (input.parents ?? []).filter((p) => sql.exec(`SELECT 1 FROM entries WHERE id = ?`, p).toArray().length);
     const sources = input.sources ?? [];
-    // No sources: stored, but capped at the lowest trust tier.
-    const trust: TrustTier = input.derivation === "promoted" ? "reviewed" : sources.length || parents.length ? "sourced" : "unverified";
+    // No sources: stored, but capped at the lowest trust tier; `reviewed` is set only by decideReview.
+    const trust: TrustTier = promoted ? "reviewed" : sources.length || parents.length ? "sourced" : "unverified";
     const kind = input.kind ?? "learning";
 
     // Judge the write against its nearest neighbours before storing it.
@@ -788,14 +795,14 @@ export class Scope extends DurableObject<ScopeEnv> {
     }
     // The original is deliberately not stored in the precedent entry. Its provenance points to
     // "a matter" by an opaque reference, never to the client.
-    const entry = await this.remember(prefix, {
+    const entry = await this.rememberInternal(prefix, {
       title: r.title,
       body: r.proposed,
       kind: "precedent",
       derivation: "promoted",
       sources: [{ uri: `matter:${r.from_ref}`, kind: "matter" }],
       origin: { agent: "review-gate", session: `review:${id}`, supervisor: reviewer, step: 0 },
-    });
+    }, true);
     sql.exec(`UPDATE reviews SET status = 'approved', reviewer = ?, entry = ?, original = '[withheld after approval]' WHERE id = ?`, reviewer, entry.id, id);
     return { review: { ...r, status: "approved", reviewer, entry: entry.id, original: "[withheld after approval]" }, entry };
   }

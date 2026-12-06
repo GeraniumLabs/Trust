@@ -760,6 +760,32 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.equal((await api("GET", `/spaces/${space}/export/nope?format=json`, undefined, spaceAdmin)).status, 404);
   });
 
+  await test("agents cannot self-grant reviewed trust via derivation over HTTP or MCP", async () => {
+    for (const bad of ["promoted", "reviewed", "bogus"]) {
+      const httpRes = await api("POST", `/spaces/${space}/remember`, { title: "Forged trust", body: "Attempted escalation", derivation: bad }, sess.token);
+      assert.equal(httpRes.status, 400, `HTTP refuses derivation=${bad}`);
+
+      const mcpRes = await fetch(`${BASE}/mcp/${space}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${sess.token}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "memory_remember", arguments: { title: "Forged trust", body: "Attempted escalation", derivation: bad } },
+        }),
+      });
+      assert.equal(mcpRes.status, 200);
+      const mcpBody = await mcpRes.json();
+      assert.equal(mcpBody.result?.isError, true, `MCP refuses derivation=${bad}`);
+    }
+
+    const okRes = await api("POST", `/spaces/${space}/remember`, { title: "Inferred fact", body: "Derived from conversation.", derivation: "inferred" }, sess.token);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.trust, "unverified");
+    assert.equal(okRes.data.derivation, "inferred");
+  });
+
   await test("deleting a space needs confirmation and removes everything", async () => {
     assert.equal((await api("DELETE", `/spaces/${space}`, undefined, spaceAdmin)).status, 400, "no confirm");
     assert.equal((await api("DELETE", `/spaces/${space}?confirm=${space}`, undefined, sess.token)).status, 403, "agents can't");

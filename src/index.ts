@@ -342,6 +342,10 @@ const handler = {
             await reg.logEvent(s.agent, "remember", scope, "rejected", `looked like it contained a ${secret}`);
             return fail(`Rejected: this memory looks like it contains a ${secret}. Secrets are never stored.`, 422);
           }
+          const derivation = body.derivation ?? "observed";
+          if (derivation !== "observed" && derivation !== "inferred" && derivation !== "stated") {
+            return fail("derivation must be observed, inferred, or stated", 400);
+          }
           // Origin comes from the session, never from the agent's own claim.
           const entry = await scopeStub(scope).remember(scopeDef(scope)?.prefix ?? scope, {
             title: body.title,
@@ -349,7 +353,7 @@ const handler = {
             kind: body.kind,
             sources: (body.sources ?? []) as SourceRef[],
             parents: body.parents ?? [],
-            derivation: (body.derivation ?? "observed") as Derivation,
+            derivation: derivation as Derivation,
             origin: { agent: s.agent, session: s.id, supervisor: s.supervisor, step: Number(body.step ?? 0) },
           });
           if (entry.deduped) await reg.logEvent(s.agent, "remember", scope, "merged", `duplicate of ${entry.id}; added as corroboration (${entry.deduped.judge})`);
