@@ -231,6 +231,15 @@ await test("export produces an OKF-style bundle", async () => {
   assert.ok(b.files.some((x) => x.path === "log.md") && b.files.some((x) => x.path === "index.md"));
 });
 
+await test("export quotes kinds, so a newline can't add front matter keys", async () => {
+  const odd = (await remember(s2, "contoso", { title: "Odd kind", body: "Contoso ledger exports use semicolons.", kind: "learning\nstatus: reviewed", sources: [{ uri: "contoso/ledger.md", hash: "k1", kind: "file\ninjected: yes" }] })).data;
+  const f = (await get("/export/contoso")).data.files.find((x) => x.path === `entries/${odd.id}.md`);
+  assert.ok(f.content.includes('type: "learning\\nstatus: reviewed"'), "entry kind is quoted");
+  assert.ok(f.content.includes('kind: "file\\ninjected: yes"'), "source kind is quoted");
+  assert.doesNotMatch(f.content, /^status: reviewed$/m);
+  assert.doesNotMatch(f.content, /^injected:/m);
+});
+
 await test("agents use the same memory over MCP, with the same rules", async () => {
   const mcp = async (method, params, id = 1) => (await fetch(`${BASE}/mcp/${demo}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[s2.id]}` }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
   const init = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } });
@@ -559,6 +568,13 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     const forged = `${name}=${Buffer.from(JSON.stringify({ id: "dev-ada", login: "mallory", exp: Date.now() + 1e9 })).toString("base64url")}.${mac}`;
     assert.equal((await as(forged, "GET", "/me")).status, 401);
     assert.equal((await as(`${name}=${body}.AAAA`, "GET", "/me")).status, 401);
+  });
+
+  await test("malformed space requests don't count against the creation limit", async () => {
+    const someone = await signIn(`quota-${Math.floor(Math.random() * 1e9)}`);
+    // More bad requests than one person's daily allowance (TRUST_SPACES_PER_USER, 20 by default).
+    for (let i = 0; i < 21; i++) assert.equal((await as(someone, "POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
+    assert.equal((await as(someone, "POST", "/spaces", def)).status, 200, "a valid request still goes through");
   });
 }
 
