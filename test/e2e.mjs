@@ -696,9 +696,32 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     const wrote = await mcp(d.token, "tools/call", { name: "memory_remember", arguments: { title: "Durable MCP clients", body: "A hosted MCP client keeps one durable session token.", sources: [{ uri: "docs/mcp.md", hash: "v1" }] } });
     assert.equal(wrote.result.isError, false);
     assert.equal((await pub("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).status, 401, "the public can't end it without a token");
+    assert.equal((await api("GET", `/spaces/${space}/sessions/${d.id}/end`, undefined, spaceAdmin)).status, 405, "ending a session requires POST");
     assert.equal((await api("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
     assert.match((await mcp(d.token, "tools/list")).error.message, /revoked/, "the next MCP call is refused");
     assert.equal((await api("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even internally");
+  });
+
+  await test("MCP path traversal from one space cannot end sessions in another space", async () => {
+    const spaceBRes = await api("POST", "/spaces", { scopes: [{ id: "mergery", label: "Mergery", kind: "project" }] });
+    assert.equal(spaceBRes.status, 200);
+    const spaceB = spaceBRes.data.space;
+    const adminB = spaceBRes.data.adminToken;
+    const sessB = (await api("POST", `/spaces/${spaceB}/sessions`, { scope: "mergery", agent: "target-agent", supervisor: "Jonathan" }, adminB)).data;
+    const mcpCall = async (spaceId, token, name, args) => (await fetch(`${BASE}/mcp/${spaceId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    })).json();
+    const traversal = `../../../../spaces/${spaceB}/sessions/${sessB.id}/end`;
+    const whyRes = await mcpCall(space, sess.token, "memory_why", { entry: traversal });
+    assert.equal(whyRes.error?.code, -32602, "memory_why rejects traversal entry");
+    const impactRes = await mcpCall(space, sess.token, "memory_impact", { entry: traversal });
+    assert.equal(impactRes.error?.code, -32602, "memory_impact rejects traversal entry");
+    // sessB must still be active and able to remember
+    const stillAlive = await mcpCall(spaceB, sessB.token, "memory_remember", { title: "Still active", body: "Traversal did not end this session." });
+    assert.equal(stillAlive.result?.isError, false, "target session in space B is still active");
+    await api("DELETE", `/spaces/${spaceB}?confirm=${spaceB}`, undefined, adminB);
   });
 
   await test("an admin can add a scope; agents can't", async () => {

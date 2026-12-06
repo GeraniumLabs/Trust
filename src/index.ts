@@ -101,6 +101,7 @@ const limitOf = (v: string | undefined, d: number) => (v === undefined || v === 
  * development has none or a loopback one. These may create spaces without a person signed in.
  */
 function internal(req: Request) {
+  if (req.headers.has("x-trust-self-call")) return false;
   const ip = req.headers.get("cf-connecting-ip");
   return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
 }
@@ -322,6 +323,7 @@ const handler = {
           const operator = !caller && parts[1] === "spaces" && internal(req);
           // POST sessions/:id/end — the admin, the operator, or the agent ending its own session.
           if (parts[4] && parts[5] === "end") {
+            if (req.method !== "POST") return fail("Method not allowed", 405);
             if (!isAdmin && !operator && agent?.id !== parts[4]) return fail("Only the admin or the session itself can end it.", caller ? 403 : 401);
             return json(await reg.endSession(parts[4], isAdmin ? "admin" : operator ? "operator" : agent!.agent));
           }
@@ -655,17 +657,35 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
   const a = msg.params?.arguments ?? {};
   const base = `${url.origin}/api/demo/${demo}`;
   const call = async (method: string, path: string, body?: unknown) => {
-    const r = await (globalThis as any).__trustSelf(new Request(`${base}${path}`, { method, headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined }), env);
+    const r = await (globalThis as any).__trustSelf(
+      new Request(`${base}${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+          "x-trust-self-call": "1",
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+    );
     return { status: r.status, data: await r.json() };
   };
+  const validEntryId = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9-]+$/.test(v);
   let out: { status: number; data: any };
   switch (msg.params?.name) {
     case "memory_recall": out = await call("POST", "/recall", { session, query: a.query, step: a.step ?? 0 }); break;
     case "memory_remember": out = await call("POST", "/remember", { session, scope: sess.scope, ...a }); break;
     case "memory_relate": out = await call("POST", "/relate", { session, scope: sess.scope, entry: a.entry, other: a.other, relation: a.relation, note: a.note }); break;
     case "memory_retract": out = await call("POST", "/retract", { session, scope: sess.scope, entry: a.entry, reason: a.reason }); break;
-    case "memory_why": out = await call("GET", `/why/${sess.scope}/${a.entry}`); break;
-    case "memory_impact": out = await call("GET", `/impact/${sess.scope}/${a.entry}`); break;
+    case "memory_why":
+      if (!validEntryId(a.entry)) return error(-32602, "Invalid entry id");
+      out = await call("GET", `/why/${encodeURIComponent(sess.scope)}/${encodeURIComponent(a.entry)}`);
+      break;
+    case "memory_impact":
+      if (!validEntryId(a.entry)) return error(-32602, "Invalid entry id");
+      out = await call("GET", `/impact/${encodeURIComponent(sess.scope)}/${encodeURIComponent(a.entry)}`);
+      break;
     default: return error(-32602, `Unknown tool: ${msg.params?.name}`);
   }
   return reply({ content: [{ type: "text", text: JSON.stringify(out.data, null, 2) }], isError: out.status >= 400 });
