@@ -209,6 +209,11 @@ await test("a reviewer resolves the conflict, and the decision is history", asyn
   assert.match(h.at(-1).note, /resolved by Jordan/);
 });
 
+await test("source-changed without a uri or hash is refused", async () => {
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts" })).status, 400, "no hash");
+  assert.equal((await post("/source-changed", { scope: "northwind", hash: "b77f00" })).status, 400, "no uri");
+});
+
 await test("when a source changes, what it taught is flagged stale, transitively", async () => {
   const out = (await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts", hash: "b77f00" })).data;
   assert.ok(out.flagged.includes(e1.id) && out.flagged.includes(e2.id), "e1 cites it, e2 builds on e1");
