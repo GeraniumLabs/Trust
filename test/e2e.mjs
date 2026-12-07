@@ -569,6 +569,33 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.equal((await as(ada, "POST", `/spaces/${made.space}/sessions`, { scope: "project", agent: "x", supervisor: "y" })).status, 401, "the cookie only reads; changes still need the key");
   });
 
+  await test("write routes refuse GET, so a link from another site can't change a space", async () => {
+    const ada = await signIn("ada");
+    const made = await (await as(ada, "POST", "/spaces", def)).json();
+    const key = made.adminToken;
+    const sp = `/spaces/${made.space}`;
+    const sess = (await api("POST", `${sp}/sessions`, { scope: "project", agent: "w1", supervisor: "t" }, key)).data;
+    const e = (await api("POST", `${sp}/remember`, { title: "Builds take 4 minutes", body: "CI builds take about 4 minutes.", sources: [{ uri: "ci.yml", hash: "c1" }] }, sess.token)).data;
+    const writes = [
+      `/sessions/${sess.id}/end`, "/sessions", "/remember", "/recall", "/relate", "/retract", "/judge",
+      `/rollback?scope=project&session=${sess.id}`, "/walls", "/remove-source", "/source-changed", "/reverify",
+      "/changes", "/promote",
+    ];
+    for (const w of writes) {
+      assert.equal((await as(ada, "GET", `${sp}${w}`)).status, 405, `GET ${w} with the owner's cookie`);
+      assert.equal((await api("GET", `${sp}${w}`, undefined, key)).status, 405, `GET ${w} with the admin key`);
+    }
+    for (const m of ["PUT", "PATCH"]) assert.equal((await api(m, `${sp}/scopes`, { id: "nope", kind: "project" }, key)).status, 405, `${m} scopes`);
+    assert.equal((await api("DELETE", `${sp}/remember`, undefined, key)).status, 405, "DELETE is only for the space itself");
+    // Nothing changed: the session is still live and the memory still active.
+    assert.equal((await api("POST", `${sp}/recall`, { query: "how long do builds take" }, sess.token)).status, 200, "the session wasn't ended");
+    assert.equal((await api("GET", `${sp}/why/project/${e.id}`, undefined, key)).data.entry.status, "active");
+    // The cookie reads only what the space page reads.
+    assert.equal((await as(ada, "GET", sp)).status, 200);
+    assert.equal((await as(ada, "GET", `${sp}/judge-config`)).status, 401, "not a page read: needs the key");
+    assert.equal((await api("GET", `${sp}/judge-config`, undefined, key)).status, 200);
+  });
+
   await test("a forged or tampered sign-in cookie is refused", async () => {
     const ada = await signIn("ada");
     const [name, value] = ada.split("=");

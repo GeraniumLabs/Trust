@@ -84,7 +84,7 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 
 ## API (per space)
 
-**Who** is the token the call needs: admin, agent, or either (an agent only within its own scope).
+**Who** is the token the call needs: admin, agent, or either (an agent only within its own scope). Every call that changes something is a POST (DELETE for the space itself); a GET to one answers 405, so a link from another site can't change a space. A signed-in owner's cookie reads only what the space page shows (the space, `graph`, `activity`, `scopes`, `why`, `impact`, `history`, `conflicts`, `stats`, `export`).
 
 | Method | Path | Who | Does |
 | --- | --- | --- | --- |

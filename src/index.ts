@@ -116,6 +116,20 @@ function internal(req: Request) {
  * caller can send it but always carries CF-Connecting-IP, so it changes nothing for them.
  */
 const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "export"]);
+
+/**
+ * The per-space actions a GET may reach. Everything else changes something and needs POST (or
+ * DELETE, for the space itself), so a link or an <img> on another site can never run it, even
+ * though the owner's SameSite=Lax sign-in cookie rides along on top-level GETs.
+ */
+const GET_ACTIONS = new Set([...INTERNAL_READS, "verify", "reviews", "relations", "judge-config"]);
+function methodAllowed(method: string, action: string | undefined) {
+  if (method === "GET") return GET_ACTIONS.has(action ?? "");
+  if (method === "DELETE") return !action;
+  return method === "POST" && !!action;
+}
+/** What a signed-in owner may read with the cookie alone, without the admin key: the space page's reads. */
+const OWNER_READS = INTERNAL_READS;
 function internalRead(req: Request, action: string | undefined) {
   return req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && internal(req) && INTERNAL_READS.has(action ?? "");
 }
@@ -264,6 +278,7 @@ const handler = {
       // Casts: the generated RPC stub types exceed TS's depth limit for these return shapes.
       const reg = env.REGISTRY.get(env.REGISTRY.idFromName(demo)) as unknown as Registry;
       if (!(await reg.exists())) return fail("This demo has expired. Start a new one.", 410);
+      if (!methodAllowed(req.method, action)) return fail("Method not allowed", 405);
       await reg.countOp();
       const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
 
@@ -271,8 +286,8 @@ const handler = {
       // session; the admin token comes back when the space is created. A session id in the body
       // is accepted only as a cross-check against the token.
       const caller = await reg.authenticate(bearer(req));
-      // A space's owner, signed in, may read it in the browser (GET only) without pasting its admin key.
-      const ownerReading = !caller && req.method === "GET" && !!user && (await reg.owner().catch(() => null))?.id === user.id;
+      // A space's owner, signed in, may read it in the browser (GET of OWNER_READS only) without pasting its admin key.
+      const ownerReading = !caller && req.method === "GET" && OWNER_READS.has(action ?? "") && !!user && (await reg.owner().catch(() => null))?.id === user.id;
       const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, action));
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
