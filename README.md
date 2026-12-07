@@ -84,6 +84,14 @@ npx wrangler secret put TRUST_SESSION_KEY   # any long random string; signs the 
 
 For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY:<anything>` and sign in at `/auth/dev?login=<name>`.
 
+**Setting up signing.** Every memory is signed (HMAC-SHA256) over its content, origin, sources, lineage, kind, status and trust, and `verify` checks it. Set the key as a secret before you deploy:
+
+```sh
+npx wrangler secret put TRUST_SIGNING_KEY   # a long random string, e.g. `openssl rand -hex 32`
+```
+
+There is no built-in key: without `TRUST_SIGNING_KEY` nothing is signed and `verify` answers `valid: false` with the reason. A signature reads `<key id>:<hmac>`, where the key id is a short hash of the key. To rotate, move the old key to `TRUST_SIGNING_KEY_PREVIOUS` and put the new one in `TRUST_SIGNING_KEY`: old signatures keep verifying, and each memory is re-signed with the new key the next time it changes. Memories signed before key ids existed report `valid: false` until they next change. For local development, add `--var TRUST_SIGNING_KEY:<anything>`.
+
 ## API (per space)
 
 **Who** is the token the call needs: admin, agent, or either (an agent only within its own scope).
@@ -116,7 +124,7 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 | POST | `source-changed` | admin | A cited source moved to a new version: flag what it taught as stale, transitively |
 | POST | `reverify` | admin | Clear a stale flag after checking the memory against the new source version |
 | GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts, or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
-| GET | `verify/:scope/:id` | either | Check a memory's signature over its origin and source versions |
+| GET | `verify/:scope/:id` | either | Check a memory's signature over its content, origin, sources, kind, status and trust (`valid`, `kid`, and a `reason` when not valid) |
 | GET | `export/:scope` | admin | The scope as an OKF-style bundle: one Markdown file per memory, plus `log.md` and `index.md` |
 | GET | `export?format=json` | admin | The space part of the JSON provenance export: scopes, agent sessions and recorded changes |
 | GET | `export/:scope?format=json&after=&limit=` | admin | One page (up to 500, default 200) of a scope's memories, oldest first: each with every version, sources, parents and every recall of it. `next` is the cursor for `after`, `null` on the last page |

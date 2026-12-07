@@ -35,7 +35,7 @@ operator_harness() { # log file
 }
 
 echo "== Worker with the heuristic judge"
-npx wrangler dev -c .wrangler.offline.jsonc --port 8787 --var TRUST_JUDGE:heuristic --var "TRUST_SPACES_PER_IP:$TRUST_SPACES_PER_IP" --var TRUST_DEV_LOGIN:1 --var "TRUST_SESSION_KEY:ci-$RANDOM-$RANDOM-$RANDOM" > /tmp/trust-heuristic.log 2>&1 &
+npx wrangler dev -c .wrangler.offline.jsonc --port 8787 --var TRUST_JUDGE:heuristic --var "TRUST_SPACES_PER_IP:$TRUST_SPACES_PER_IP" --var TRUST_DEV_LOGIN:1 --var "TRUST_SESSION_KEY:ci-$RANDOM-$RANDOM-$RANDOM" --var "TRUST_SIGNING_KEY:ci-$RANDOM-$RANDOM-$RANDOM" > /tmp/trust-heuristic.log 2>&1 &
 PIDS+=($!)
 wait_for http://localhost:8787/ /tmp/trust-heuristic.log
 operator_harness /tmp/trust-operator.log
@@ -54,6 +54,23 @@ wait_for http://localhost:8790/ /tmp/trust-disabled.log
 operator_harness /tmp/trust-operator-disabled.log
 BASE_URL=http://localhost:8790 node test/disabled.mjs
 cleanup; PIDS=(); sleep 2
+
+echo "== Signing keys: none, then A, then a rotation to B"
+KEY_A="ci-a-$RANDOM-$RANDOM-$RANDOM"
+KEY_B="ci-b-$RANDOM-$RANDOM-$RANDOM"
+# A port per phase, so a test never reaches the previous phase's Worker. Phases a and b share
+# the local storage under .wrangler/state, so b sees what a signed.
+signing_phase() { # phase, port, extra --var arguments...
+  local phase=$1 port=$2 log=/tmp/trust-signing-$1.log; shift 2
+  npx wrangler dev -c .wrangler.offline.jsonc --port "$port" --var TRUST_JUDGE:heuristic "$@" > "$log" 2>&1 &
+  PIDS+=($!)
+  wait_for "http://localhost:$port/" "$log"
+  BASE_URL="http://localhost:$port" PHASE=$phase node test/signing.mjs
+  cleanup; PIDS=(); sleep 2
+}
+signing_phase nokey 8791
+signing_phase a 8792 --var "TRUST_SIGNING_KEY:$KEY_A"
+signing_phase b 8793 --var "TRUST_SIGNING_KEY:$KEY_B" --var "TRUST_SIGNING_KEY_PREVIOUS:$KEY_A"
 
 echo "== Oracle eval"
 unset TRUST_SPACES_PER_IP TRUST_DEV_LOGIN
