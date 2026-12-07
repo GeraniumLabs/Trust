@@ -55,9 +55,10 @@ operator_harness /tmp/trust-operator-disabled.log
 BASE_URL=http://localhost:8790 node test/disabled.mjs
 cleanup; PIDS=(); sleep 2
 
-echo "== Signing keys: none, then A, then a rotation to B"
+echo "== Signing keys: none, then A, then a rotation to B, then B lost and replaced by C"
 KEY_A="ci-a-$RANDOM-$RANDOM-$RANDOM"
 KEY_B="ci-b-$RANDOM-$RANDOM-$RANDOM"
+KEY_C="ci-c-$RANDOM-$RANDOM-$RANDOM"
 # A port per phase, so a test never reaches the previous phase's Worker. Phases a and b share
 # the local storage under .wrangler/state, so b sees what a signed.
 signing_phase() { # phase, port, extra --var arguments...
@@ -65,12 +66,14 @@ signing_phase() { # phase, port, extra --var arguments...
   npx wrangler dev -c .wrangler.offline.jsonc --port "$port" --var TRUST_JUDGE:heuristic "$@" > "$log" 2>&1 &
   PIDS+=($!)
   wait_for "http://localhost:$port/" "$log"
+  operator_harness "/tmp/trust-signing-$phase-operator.log"
   BASE_URL="http://localhost:$port" PHASE=$phase node test/signing.mjs
   cleanup; PIDS=(); sleep 2
 }
 signing_phase nokey 8791
 signing_phase a 8792 --var "TRUST_SIGNING_KEY:$KEY_A"
 signing_phase b 8793 --var "TRUST_SIGNING_KEY:$KEY_B" --var "TRUST_SIGNING_KEY_PREVIOUS:$KEY_A"
+signing_phase c 8794 --var "TRUST_SIGNING_KEY:$KEY_C"
 
 echo "== Oracle eval"
 unset TRUST_SPACES_PER_IP TRUST_DEV_LOGIN

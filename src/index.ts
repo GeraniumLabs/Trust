@@ -23,6 +23,7 @@ interface Env extends AuthEnv {
   // makes the /new page answer 404. Unset (or any other value), both keep today's behaviour.
   TRUST_DISABLE_DEMO?: string;
   TRUST_DISABLE_NEW?: string;
+  TRUST_SIGNING_KEY?: string; // see Scope: resign needs it set
 }
 
 const DEMO_SCOPES: ScopeDef[] = [
@@ -278,6 +279,30 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           erased.push({ scope: d.id, count: out.count, at: out.at });
         }
         return json({ space, erased, total: erased.reduce((n, e) => n + e.count, 0) });
+      }
+      // POST /api/spaces/:id/resign -> recover signatures after a signing-key rotation or loss, from the
+      // operator's own Worker only (as erase above). { scope } or { all: true }, with { actor }.
+      // Memories signed with TRUST_SIGNING_KEY_PREVIOUS are re-signed with the current key. Ones whose
+      // signature can't be checked (unknown key, legacy, unsigned) are re-signed only with
+      // { acceptUnverified: true }, and each records who vouched for it. Tampered ones are only listed.
+      if (parts[1] === "spaces" && parts[3] === "resign" && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const space = parts[2];
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        if (!env.TRUST_SIGNING_KEY) return fail("No signing key is configured (TRUST_SIGNING_KEY): set one before re-signing.", 409);
+        const all = body.all === true;
+        if (all === (typeof body.scope === "string")) return fail("resign needs either { scope } or { all: true }", 400);
+        const defs = await reg.scopes();
+        const targets = all ? defs : defs.filter((d) => d.id === body.scope);
+        if (!targets.length) return fail("Unknown scope", 404);
+        const actor = String(body.actor || "operator").slice(0, 200);
+        const scopes = [];
+        for (const d of targets) {
+          const stub = env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope;
+          scopes.push({ scope: d.id, ...(await stub.resignAll(actor, body.acceptUnverified === true)) });
+        }
+        return json({ space, acceptUnverified: body.acceptUnverified === true, scopes });
       }
       // Demo and persistent spaces share every other route: /api/demo/:id/... and /api/spaces/:id/...
       if ((parts[1] !== "demo" && parts[1] !== "spaces") || !parts[2]) return fail("Not found", 404);

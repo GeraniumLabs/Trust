@@ -92,6 +92,8 @@ npx wrangler secret put TRUST_SIGNING_KEY   # a long random string, e.g. `openss
 
 There is no built-in key: without `TRUST_SIGNING_KEY` nothing is signed and `verify` answers `valid: false` with the reason. A signature reads `<key id>:<hmac>`, where the key id is a short hash of the key. To rotate, move the old key to `TRUST_SIGNING_KEY_PREVIOUS` and put the new one in `TRUST_SIGNING_KEY`: old signatures keep verifying, and each memory is re-signed with the new key the next time it changes. Memories signed before key ids existed report `valid: false` until they next change. For local development, add `--var TRUST_SIGNING_KEY:<anything>`.
 
+**Recovering after a rotation or a lost key.** `verify` gives a `code` whenever a signature isn't valid: `no_key`, `unsigned`, `legacy`, `unknown_key` (signed with a key this server doesn't hold) or `tampered` (the key is held, but the memory changed after it was signed). The operator's own Worker can re-sign a space with `POST /api/spaces/:id/resign` and `{ "scope": "<id>" }` or `{ "all": true }`, plus an `actor`. Memories signed with `TRUST_SIGNING_KEY_PREVIOUS` are re-signed with the current key, so after one run the previous key can be removed. Memories whose signature can't be checked (`unknown_key`, `legacy`, `unsigned`) are re-signed only with `"acceptUnverified": true`, and each gets a history entry naming who vouched for it. `tampered` memories are never re-signed, only listed. Public requests to this route get a plain 404.
+
 ## API (per space)
 
 **Who** is the token the call needs: admin, agent, or either (an agent only within its own scope).
