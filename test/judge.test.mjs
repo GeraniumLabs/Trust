@@ -165,5 +165,32 @@ await test("resolveJudge warns when the requested judge can't be built", async (
   assert.equal(J.resolveJudge({ TRUST_JUDGE: "workers-ai", AI: { run: async () => ({}) } }).warning, null);
 });
 
+await test("resolveJudge validates TRUST_JUDGE_TIMEOUT_MS and SystemOneJudge aborts on timeout", async () => {
+  const bad = J.resolveJudge({ TRUST_JUDGE: "systemone", TRUST_JUDGE_URL: base, TRUST_JUDGE_TIMEOUT_MS: "not-a-number" });
+  assert.match(bad.warning, /Invalid TRUST_JUDGE_TIMEOUT_MS/);
+  assert.equal(bad.judge.name, "systemone:kev-4b");
+
+  const zero = J.resolveJudge({ TRUST_JUDGE: "workers-ai", AI: { run: async () => ({}) }, TRUST_JUDGE_TIMEOUT_MS: "0" });
+  assert.match(zero.warning, /Invalid TRUST_JUDGE_TIMEOUT_MS/);
+
+  let aborted = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("aborted"));
+      });
+    });
+  try {
+    const j = new J.SystemOneJudge("https://judge.example.test", "kev-4b", undefined, 25);
+    const out = await j.judge({ title: "A", body: "A", kind: "learning" }, [{ title: "B", body: "B", kind: "learning" }]);
+    assert.equal(aborted, true, "AbortController signal fires on timeout");
+    assert.match(out[0].fallback, /timed out after 25 ms/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 server.close();
 console.log(`\n${passed} passed`);
