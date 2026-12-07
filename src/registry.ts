@@ -3,7 +3,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
-import { importWrappedKey, keks, newWrappedKey, type KeyEnv, type WrappedKey } from "./keys";
+import { importWrappedKey, keks, newWrappedKey, unwrap, wrap, type KeyEnv, type WrappedKey } from "./keys";
 
 export interface RegistryEnv extends KeyEnv {
   SCOPE: DurableObjectNamespace;
@@ -135,6 +135,68 @@ export class Registry extends DurableObject<RegistryEnv> {
     const meta = (k: string) => (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = ?`, k).toArray()[0] as any)?.v ?? null;
     const id = meta("owner_id");
     return id ? { id, login: meta("owner_login") } : null;
+  }
+
+  /** The keyring without key material: kid, algorithm, state, which master key wrapped it, when. */
+  async keyringInfo() {
+    this.init();
+    return this.ctx.storage.sql.exec(`SELECT kid, alg, state, kek_id, created_at, changed_at, by FROM signing_keys ORDER BY created_at`).toArray() as any[];
+  }
+
+  /**
+   * Change the space's signing key (see keys.ts):
+   * - routine: a new current key; the old one becomes previous and keeps verifying until a re-sign.
+   * - compromised: a new current key; the old one is revoked and stops verifying at once (and any
+   *   previous keys with it), so what it signed can only be re-signed by someone vouching for it.
+   * - migrate: only give a space from before keyrings its keyring (as its first write would).
+   * - rewrap: no new key; every key is re-wrapped under the current master key, after TRUST_KEK
+   *   moved to TRUST_KEK_PREVIOUS. Every other reason rewraps too.
+   * Returns the keyring without key material.
+   */
+  async rotateKey(reason: "routine" | "compromised" | "migrate" | "rewrap", by: string) {
+    this.init();
+    if (!(await this.exists())) throw new Error("Unknown space");
+    const all = await keks(this.env);
+    if (!all.length) throw new Error("No master key is configured (TRUST_KEK), so this space can't have its own signing keys.");
+    const sql = this.ctx.storage.sql;
+    const had = (await this.keyring()).length > 0;
+    await this.ensureKeyring(by);
+    const kek = all[0];
+    // Re-wrap every key still wrapped under an older master key.
+    const rewrapped: string[] = [];
+    for (const k of await this.keyring()) {
+      if (k.kek_id === kek.id || k.state === "revoked") continue;
+      const raw = await unwrap(all, this.space, k);
+      if (!raw) continue; // wrapped under a master key this server no longer holds: left as it is
+      sql.exec(`UPDATE signing_keys SET wrapped = ?, kek_id = ?, changed_at = ?, by = ? WHERE kid = ?`, await wrap(kek, this.space, k.kid, raw), kek.id, Date.now(), by, k.kid);
+      rewrapped.push(k.kid);
+    }
+    if (rewrapped.length) this.log(by, "signing_key", "", "ok", `re-wrapped ${rewrapped.join(", ")} under master key ${kek.id}`);
+    if ((reason === "routine" || reason === "compromised") && had) {
+      const next = await newWrappedKey(kek, this.space, "current");
+      const now = Date.now();
+      const old = (sql.exec(`SELECT kid FROM signing_keys WHERE state = 'current'`).toArray() as any[]).map((r) => r.kid as string);
+      const dropped = reason === "compromised" ? (sql.exec(`SELECT kid FROM signing_keys WHERE state = 'previous'`).toArray() as any[]).map((r) => r.kid as string) : [];
+      this.ctx.storage.transactionSync(() => {
+        if (reason === "compromised") sql.exec(`UPDATE signing_keys SET state = 'revoked', wrapped = '', changed_at = ?, by = ? WHERE state IN ('current', 'previous')`, now, by);
+        else sql.exec(`UPDATE signing_keys SET state = 'previous', changed_at = ?, by = ? WHERE state = 'current'`, now, by);
+        sql.exec(`INSERT INTO signing_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, next.kid, next.alg, next.state, next.wrapped, next.kek_id, next.created_at, now, by);
+      });
+      this.log(by, "signing_key", "", "ok", reason === "compromised"
+        ? `signing key ${next.kid} made; ${[...old, ...dropped].join(", ")} revoked (compromised)`
+        : `signing key ${next.kid} made; ${old.join(", ")} kept as previous until re-signed`);
+    }
+    return this.keyringInfo();
+  }
+
+  /** Delete the previous keys, once a full re-sign has moved every memory off them. */
+  async dropPreviousKeys(by: string) {
+    this.init();
+    const kids = (this.ctx.storage.sql.exec(`SELECT kid FROM signing_keys WHERE state = 'previous'`).toArray() as any[]).map((r) => r.kid as string);
+    if (!kids.length) return [];
+    this.ctx.storage.sql.exec(`DELETE FROM signing_keys WHERE state = 'previous'`);
+    this.log(by, "signing_key", "", "ok", `previous signing keys ${kids.join(", ")} deleted: every memory is re-signed`);
+    return kids;
   }
 
   /** A new admin token for the space's owner; every earlier admin token stops working. */

@@ -78,6 +78,11 @@ echo "== Per-space keys: a master key added (spaces get their own keys), then th
 KEK="ci-kek-$RANDOM-$RANDOM-$RANDOM"
 signing_phase d 8795 --var "TRUST_SIGNING_KEY:$KEY_C" --var "TRUST_KEK:$KEK"
 signing_phase e 8796 --var "TRUST_SIGNING_KEY:$KEY_C"
+echo "== Per-space keys: rotation and revocation, then a master-key rotation"
+KEK2="ci-kek2-$RANDOM-$RANDOM-$RANDOM"
+signing_phase f 8797 --var "TRUST_SIGNING_KEY:$KEY_C" --var "TRUST_KEK:$KEK"
+signing_phase g 8798 --var "TRUST_SIGNING_KEY:$KEY_C" --var "TRUST_KEK:$KEK2" --var "TRUST_KEK_PREVIOUS:$KEK"
+signing_phase h 8800 --var "TRUST_SIGNING_KEY:$KEY_C" --var "TRUST_KEK:$KEK2"
 
 echo "== Oracle eval"
 unset TRUST_SPACES_PER_IP TRUST_DEV_LOGIN

@@ -302,7 +302,14 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           const stub = env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope;
           scopes.push({ scope: d.id, ...(await stub.resignAll(actor, body.acceptUnverified === true)) });
         }
-        return json({ space, acceptUnverified: body.acceptUnverified === true, scopes });
+        // After a full re-sign nothing is signed with the space's previous keys, so they go, unless a
+        // memory was tampered with: its key stays so it keeps reporting tampered, never something to vouch for.
+        let dropped: string[] = [];
+        if (all && !scopes.some((s) => s.tampered.length)) {
+          dropped = await reg.dropPreviousKeys(`operator:${actor}`);
+          if (dropped.length) for (const d of defs) await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).reloadKeys();
+        }
+        return json({ space, acceptUnverified: body.acceptUnverified === true, scopes, droppedKeys: dropped });
       }
       // Demo and persistent spaces share every other route: /api/demo/:id/... and /api/spaces/:id/...
       if ((parts[1] !== "demo" && parts[1] !== "spaces") || !parts[2]) return fail("Not found", 404);
@@ -358,6 +365,25 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       }
 
       switch (action) {
+        // GET signing-key -> the space's signing keys: kid, state, algorithm, never key material.
+        // POST signing-key { reason, actor } -> change them (Registry.rotateKey). The space's admin
+        // may make a routine rotation; "compromised", "migrate" and "rewrap" are for the operator's
+        // own Worker. Re-sign afterwards (POST /api/spaces/:id/resign) to move memories to the new key.
+        case "signing-key": {
+          const operator = !caller && parts[1] === "spaces" && via.operator;
+          if (!isAdmin && !operator) return needAdmin()!;
+          if (req.method === "GET") return json({ space: demo, keys: await reg.keyringInfo() });
+          if (req.method !== "POST") return fail("Method not allowed", 405);
+          const reason = body.reason ?? "routine";
+          if (!["routine", "compromised", "migrate", "rewrap"].includes(reason)) return fail("reason must be routine, compromised, migrate or rewrap", 400);
+          if (reason !== "routine" && !operator) return fail("Only the operator can revoke, migrate or re-wrap a space's keys.", 403);
+          if (!(await keks(env)).length) return fail("No master key is configured (TRUST_KEK), so spaces can't have their own signing keys.", 409);
+          const by = operator ? `operator:${String(body.actor || "operator").slice(0, 200)}` : "admin";
+          const keys = await reg.rotateKey(reason, by);
+          for (const d of spaceScopes) await scopeStub(d.id).reloadKeys();
+          return json({ space: demo, reason, current: keys.find((k) => k.state === "current")?.kid ?? null, keys });
+        }
+
         case "scopes": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method === "GET") return json(spaceScopes);

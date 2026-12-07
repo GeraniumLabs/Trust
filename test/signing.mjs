@@ -12,6 +12,11 @@
 //                first write with C as its previous key, and re-signing moves it over unvouched.
 //   PHASE=e      TRUST_SIGNING_KEY=C, no TRUST_KEK: a space with a keyring is never signed with the
 //                server key, and verify says the master key is missing.
+//   PHASE=f      TRUST_KEK=K again: a space's key is rotated (by its admin), re-signed and the old
+//                key dropped; then revoked as compromised, so only vouching recovers its memories.
+//   PHASE=g      TRUST_KEK=K2, TRUST_KEK_PREVIOUS=K: keys wrapped under K still work, and the
+//                operator re-wraps them under K2 without re-signing anything.
+//   PHASE=h      TRUST_KEK=K2 only: the re-wrapped keys still verify.
 // Phases a, b and c share STATE_FILE, and the Worker's local storage, between runs. Each phase
 // also runs the operator harness (test/operator) at OPERATOR_URL.
 // Usage: BASE_URL=http://localhost:8791 PHASE=nokey node test/signing.mjs
@@ -213,14 +218,94 @@ if (PHASE === "nokey") {
     assert.ok(e.id, "the write itself still works");
     assert.equal((await verifyIn(keyed, e.id)).signature, null, "not signed with the server key");
   });
+  await test("without the master key, a space's keys can't be rotated", async () => {
+    assert.equal((await op("POST", `/spaces/${keyed.space}/signing-key`, { reason: "routine", actor: "ops-test" })).status, 409);
+  });
   await test("spaces without a keyring keep using the server key", async () => {
     const d = await newDemo();
     const v = await verify(d, (await write(d, "server-key")).id);
     assert.equal(v.valid, true);
     assert.equal(v.kid, serverKid);
   });
+} else if (PHASE === "f") {
+  const { keyed } = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+  const keysOf = async (p) => (await api("GET", `/spaces/${p.space}/signing-key`, undefined, p.admin)).data.keys;
+  const rotate = (p, reason, token = p.admin) => api("POST", `/spaces/${p.space}/signing-key`, { reason }, token);
+  await test("the space's admin sees its keys, never their material", async () => {
+    const keys = await keysOf(keyed);
+    assert.deepEqual(keys.map((k) => [k.kid, k.state, k.alg]), [[keyed.kid, "current", "HS256"]]);
+    assert.equal(JSON.stringify(keys).includes("wrapped"), false);
+    assert.equal((await api("GET", `/spaces/${keyed.space}/signing-key`)).status, 401);
+  });
+  await test("the admin rotates the space's key: old signatures keep verifying until re-signed", async () => {
+    const r = await rotate(keyed, "routine");
+    assert.equal(r.status, 200);
+    assert.notEqual(r.data.current, keyed.kid);
+    const v = await verifyIn(keyed);
+    assert.equal(v.valid, true);
+    assert.equal(v.kid, keyed.kid, "still the old key's signature");
+    assert.deepEqual((await keysOf(keyed)).map((k) => k.state), ["previous", "current"]);
+    const e = await writeIn(keyed, "after-rotation");
+    assert.equal((await verifyIn(keyed, e.id)).kid, r.data.current, "new memories use the new key");
+  });
+  await test("only the operator can revoke a key, and no one without a token can rotate", async () => {
+    assert.equal((await rotate(keyed, "compromised")).status, 403);
+    assert.equal((await rotate(keyed, "routine", null)).status, 401);
+    assert.equal((await rotate(keyed, "sideways")).status, 400);
+  });
+  await test("a full re-sign moves every memory to the new key and deletes the previous key", async () => {
+    const r = (await resign(keyed)).data;
+    assert.ok(r.scopes[0].resigned.includes(keyed.entry));
+    assert.deepEqual(r.droppedKeys, [keyed.kid]);
+    const v = await verifyIn(keyed);
+    assert.equal(v.valid, true);
+    assert.notEqual(v.kid, keyed.kid);
+    assert.deepEqual((await keysOf(keyed)).map((k) => k.state), ["current"]);
+  });
+  await test("a compromised key is revoked: its signatures stop verifying, and only vouching re-signs them", async () => {
+    const before = (await verifyIn(keyed)).kid;
+    const r = await op("POST", `/spaces/${keyed.space}/signing-key`, { reason: "compromised", actor: "ops-test" });
+    assert.equal(r.status, 200);
+    const v = await verifyIn(keyed);
+    assert.equal(v.valid, false);
+    assert.equal(v.code, "revoked_key");
+    assert.equal(v.kid, before);
+    const plain = (await resign(keyed)).data;
+    assert.ok(plain.scopes[0].skipped.some((x) => x.id === keyed.entry && x.code === "revoked_key"));
+    const vouched = (await resign(keyed, { acceptUnverified: true })).data;
+    assert.ok(vouched.scopes[0].vouched.includes(keyed.entry));
+    const after = await verifyIn(keyed);
+    assert.equal(after.valid, true);
+    assert.equal(after.kid, r.data.current);
+    writeFileSync(STATE_FILE, JSON.stringify({ ...JSON.parse(readFileSync(STATE_FILE, "utf8")), keyed: { ...keyed, kid: after.kid } }));
+  });
+} else if (PHASE === "g" || PHASE === "h") {
+  const { keyed } = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+  const keysOf = async (p) => (await api("GET", `/spaces/${p.space}/signing-key`, undefined, p.admin)).data.keys;
+  if (PHASE === "g") {
+    await test("after the master key moves to TRUST_KEK_PREVIOUS, the space's keys still work", async () => {
+      const v = await verifyIn(keyed);
+      assert.equal(v.valid, true);
+      assert.equal(v.kid, keyed.kid);
+    });
+    await test("the operator re-wraps the space's keys under the new master key, re-signing nothing", async () => {
+      const before = (await keysOf(keyed)).find((k) => k.state === "current");
+      const r = await op("POST", `/spaces/${keyed.space}/signing-key`, { reason: "rewrap", actor: "ops-test" });
+      assert.equal(r.status, 200);
+      assert.equal(r.data.current, keyed.kid, "the same signing key");
+      const after = r.data.keys.find((k) => k.state === "current");
+      assert.notEqual(after.kek_id, before.kek_id, "wrapped under the new master key");
+      assert.equal((await verifyIn(keyed)).valid, true);
+    });
+  } else {
+    await test("once re-wrapped, the old master key can be removed", async () => {
+      const v = await verifyIn(keyed);
+      assert.equal(v.valid, true);
+      assert.equal(v.kid, keyed.kid);
+    });
+  }
 } else {
-  throw new Error("Set PHASE to nokey, a, b, c, d or e");
+  throw new Error("Set PHASE to nokey or a to h");
 }
 
 console.log(`\n${passed} passed`);
