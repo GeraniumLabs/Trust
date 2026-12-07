@@ -1,6 +1,7 @@
 // Trust v1: agent memory that knows where every memory came from.
 // Worker = API router + static demo page. Registry DO authorizes; Scope DOs store.
 
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { Registry, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
@@ -12,8 +13,8 @@ interface Env extends AuthEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
   ASSETS: Fetcher;
-  // Persistent spaces are made by people signed in with GitHub (or by the operator's own Workers over a
-  // service binding); demo spaces by anyone. These limit how many. A day is 24 hours; "0" is no limit.
+  // Persistent spaces are made by people signed in with GitHub (or by the operator's own Workers through the
+  // Operator entrypoint); demo spaces by anyone. These limit how many. A day is 24 hours; "0" is no limit.
   TRUST_SPACES_PER_USER?: string; // persistent spaces per person a day, default 20
   TRUST_SPACES_PER_IP?: string; // demo spaces per visitor IP a day, default 10
   TRUST_SPACES_PER_DAY?: string; // all new spaces on the server a day, default 1000
@@ -99,37 +100,48 @@ const DAY = 24 * 3600 * 1000;
 const limitOf = (v: string | undefined, d: number) => (v === undefined || v === "" || isNaN(Number(v)) ? d : Math.max(0, Number(v)));
 
 /**
- * Calls from the operator's own Workers over a service binding carry no CF-Connecting-IP (Cloudflare
- * sets it on every request from the internet, and it can't be removed from outside); local
- * development has none or a loopback one. These may create spaces without a person signed in.
+ * Who reached the Worker. Operator powers (creating spaces without a person, rotating admin keys,
+ * erasing, starting and ending sessions without a token, reading as admin) come only through the
+ * named `Operator` entrypoint below, which the operator's own Workers reach over a service binding
+ * (`{ "service": "trust", "entrypoint": "Operator" }`). The public `fetch` never has them, whatever
+ * headers a request carries: nothing a caller sends can make it the operator.
  */
-function internal(req: Request) {
-  const ip = req.headers.get("cf-connecting-ip");
-  return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
+interface Via {
+  operator: boolean;
 }
+const PUBLIC: Via = { operator: false };
+const OPERATOR: Via = { operator: true };
 
 /**
- * Read-only admin for the operator's own Worker (U4): a GET from an internal caller that asks for it
- * with `X-Trust-Internal-Read: 1` counts as admin, for these reads only. The operator's control
+ * Read-only admin for the operator's own Worker (U4): a GET through the Operator entrypoint that asks
+ * for it with `X-Trust-Internal-Read: 1` counts as admin, for these reads only. The operator's control
  * plane never holds a space's admin token, but its logs, explorer and export need to read a space.
- * The header keeps plain local requests (which are also "internal") behaving as before; a public
- * caller can send it but always carries CF-Connecting-IP, so it changes nothing for them.
+ * The header keeps the operator's other calls from reading as admin by accident; a public caller can
+ * send it, and it changes nothing for them.
  */
 const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "export"]);
-function internalRead(req: Request, action: string | undefined) {
-  return req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && internal(req) && INTERNAL_READS.has(action ?? "");
+function internalRead(req: Request, via: Via, action: string | undefined) {
+  return via.operator && req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && INTERNAL_READS.has(action ?? "");
 }
 
 const counter = (env: Env, name: string) => env.REGISTRY.get(env.REGISTRY.idFromName(`__limit:${name}`)) as unknown as Registry;
 const tooMany = (what: string, retryAfter: number) =>
   new Response(JSON.stringify({ error: `${what} Try again in ${Math.ceil(retryAfter / 3600)} hour(s).` }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(retryAfter) } });
 
+const localRun = (req: Request) => {
+  const ip = req.headers.get("cf-connecting-ip");
+  return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
+};
+
 /** A 429 when this caller, or the whole server, has created its share of spaces today; else null. */
-async function creationLimit(req: Request, env: Env, user: User | null): Promise<Response | null> {
+async function creationLimit(req: Request, env: Env, via: Via, user: User | null): Promise<Response | null> {
   if (user) {
     const mine = await counter(env, `user:${user.id}`).hit(limitOf(env.TRUST_SPACES_PER_USER, 20), DAY);
     if (!mine.ok) return tooMany("You've created as many spaces as one person can today.", mine.retryAfter);
-  } else if (!internal(req)) {
+  } else if (!via.operator && !localRun(req)) {
+    // Per visitor, by the IP Cloudflare's edge reports. A local run (no IP, or a loopback one) has
+    // no visitor to count and meets only the server-wide limit below, as before. This header only
+    // picks a rate-limit bucket; it grants nothing.
     const ip = req.headers.get("cf-connecting-ip")!;
     const tag = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`trust-ip:${ip}`)))).slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
     const mine = await counter(env, `ip:${tag}`).hit(limitOf(env.TRUST_SPACES_PER_IP, 10), DAY);
@@ -145,7 +157,18 @@ const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Beare
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  fetch: (req: Request, env: Env) => route(req, env, PUBLIC),
+};
+
+/** The operator's own Workers, over a service binding to this entrypoint: see Via above. */
+export class Operator extends WorkerEntrypoint<Env> {
+  fetch(req: Request) {
+    return route(req, this.env, OPERATOR);
+  }
+}
+
+async function route(req: Request, env: Env, via: Via): Promise<Response> {
+  {
     const url = new URL(req.url);
     const signin = await authRoutes(req, env, url);
     if (signin) return signin;
@@ -181,7 +204,7 @@ const handler = {
         return fail("Not found", 404);
       }
       // Persistent spaces need a signed-in person (or the operator's own Worker); demos are open.
-      if (parts[1] === "spaces" && parts.length === 2 && req.method === "POST" && !user && !internal(req)) {
+      if (parts[1] === "spaces" && parts.length === 2 && req.method === "POST" && !user && !via.operator) {
         return json({ error: "Sign in with GitHub to create a space.", signIn: signInReady(env) ? "/auth/github?return=/new/" : null }, 401);
       }
       // TRUST_DISABLE_DEMO=1: no throwaway demo spaces, so POST /api/demo answers 404, before any
@@ -191,7 +214,7 @@ const handler = {
       }
       // POST /api/demo -> a throwaway demo space (an hour, capped).
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST") {
-        const limited = await creationLimit(req, env, null);
+        const limited = await creationLimit(req, env, via, null);
         if (limited) return limited;
         const id = crypto.randomUUID().slice(0, 8);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
@@ -207,7 +230,7 @@ const handler = {
         if (defs.filter((d: ScopeDef) => d.kind === "precedent").length > 1) return fail("a space has at most one precedent scope", 400);
         // Count against the creation limits only once the request is valid, so a malformed POST
         // doesn't use up a visitor's (or the server's) quota.
-        const limited = await creationLimit(req, env, user);
+        const limited = await creationLimit(req, env, via, user);
         if (limited) return limited;
         const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
@@ -218,22 +241,22 @@ const handler = {
         return json({ space: id, persistent: true, scopes: defs, adminToken });
       }
       // POST /api/spaces/:id/admin-key -> a new admin token for a space, from the operator's own
-      // Worker over a service binding (the same internal rule as space creation above): earlier
+      // Worker through the Operator entrypoint (as space creation above): earlier
       // admin tokens stop working, the new one is returned once. Public requests get a plain 404,
       // so a leaked key can't be used to mint a fresh one from outside.
       if (parts[1] === "spaces" && parts[3] === "admin-key" && !parts[4] && req.method === "POST") {
-        if (!internal(req)) return fail("Not found", 404);
+        if (!via.operator) return fail("Not found", 404);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         return json({ space: parts[2], url: `${url.origin}/api/spaces/${parts[2]}`, adminToken: await reg.newAdminKey("operator") });
       }
-      // POST /api/spaces/:id/erase -> erase memories, from the operator's own Worker only (the same
-      // internal rule as admin-key above; public requests get a plain 404, even with the admin key).
+      // POST /api/spaces/:id/erase -> erase memories, from the operator's own Worker only (through the
+      // Operator entrypoint, as admin-key above; public requests get a plain 404, even with the admin key).
       // { scope, actor } erases one scope; { all: true, actor } erases every scope in the space.
       // The space, its scopes and sessions stay; each erased scope keeps a tombstone (who, when,
       // how many, no content) that activity, why, history and impact report.
       if (parts[1] === "spaces" && parts[3] === "erase" && !parts[4] && req.method === "POST") {
-        if (!internal(req)) return fail("Not found", 404);
+        if (!via.operator) return fail("Not found", 404);
         const space = parts[2];
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
@@ -273,7 +296,7 @@ const handler = {
       const caller = await reg.authenticate(bearer(req));
       // A space's owner, signed in, may read it in the browser (GET only) without pasting its admin key.
       const ownerReading = !caller && req.method === "GET" && !!user && (await reg.owner().catch(() => null))?.id === user.id;
-      const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, action));
+      const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, via, action));
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
       const needAgent = () => {
@@ -320,11 +343,11 @@ const handler = {
         }
 
         case "sessions": {
-          // The operator's own Worker over a service binding (the internal rule used for space
+          // The operator's own Worker through the Operator entrypoint (as for space
           // creation and admin-key rotation) may start and end sessions without a token, so a
           // hosted control plane that holds no admin tokens can issue and revoke agent credentials.
           // Persistent spaces only, like admin-key rotation; demo spaces keep needing their key.
-          const operator = !caller && parts[1] === "spaces" && internal(req);
+          const operator = !caller && parts[1] === "spaces" && via.operator;
           // POST sessions/:id/end — the admin, the operator, or the agent ending its own session.
           if (parts[4] && parts[5] === "end") {
             if (!isAdmin && !operator && agent?.id !== parts[4]) return fail("Only the admin or the session itself can end it.", caller ? 403 : 401);
@@ -583,8 +606,8 @@ const handler = {
     } catch (e: any) {
       return fail(String(e?.message ?? e), 400);
     }
-  },
-};
+  }
+}
 
 (globalThis as any).__trustSelf = (req: Request, env: Env) => handler.fetch(req, env);
 export default handler;

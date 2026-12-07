@@ -7,9 +7,10 @@
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:8787";
+const OPERATOR = process.env.OPERATOR_URL ?? "http://localhost:8789"; // test/operator, bound to the Operator entrypoint
 
-async function api(method, path, body, token) {
-  const res = await fetch(`${BASE}/api${path}`, {
+async function api(method, path, body, token, base = BASE) {
+  const res = await fetch(`${base}/api${path}`, {
     method,
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
@@ -40,8 +41,8 @@ await test("/new answers 404 at every path it lives at", async () => {
 await test("the rest of the server is untouched", async () => {
   assert.equal((await fetch(`${BASE}/`)).status, 200, "the landing page is still served");
   assert.equal((await fetch(`${BASE}/try/`)).status, 200, "so is the demo");
-  // From the operator's own Worker (no CF-Connecting-IP), persistent spaces still work.
-  const made = await api("POST", "/spaces", { name: "no demos", scopes: [{ id: "project", kind: "project" }] });
+  // From the operator's own Worker (through the Operator entrypoint), persistent spaces still work.
+  const made = await api("POST", "/spaces", { name: "no demos", scopes: [{ id: "project", kind: "project" }] }, undefined, OPERATOR);
   assert.equal(made.status, 200, "the operator's own Worker still makes spaces");
   assert.match(made.data.adminToken, /^trust_adm_/);
   const sess = await api("POST", `/spaces/${made.data.space}/sessions`, { scope: "project", agent: "e2e", supervisor: "ci" }, made.data.adminToken);

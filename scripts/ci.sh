@@ -14,7 +14,9 @@ export TRUST_SPACES_PER_IP=3
 # Sign-in without GitHub, with a throwaway cookie key, so the ownership checks run.
 export TRUST_DEV_LOGIN=1
 PIDS=()
-cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
+# Stop each Worker with its children (npx -> wrangler -> workerd), so a port is free for the next one.
+killtree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
+cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && killtree "$p"; done; }
 trap cleanup EXIT
 
 wait_for() { # url, log file
@@ -24,10 +26,19 @@ wait_for() { # url, log file
 
 node scripts/offline-config.mjs
 
+# The operator's own Worker, for the checks that need operator powers: test/operator binds to the
+# running Trust Worker's Operator entrypoint (through wrangler's local dev registry) on port 8789.
+operator_harness() { # log file
+  (cd test/operator && npx wrangler dev --port 8789 --inspector-port 9339 > "$1" 2>&1) &
+  PIDS+=($!)
+  wait_for http://localhost:8789/ "$1"
+}
+
 echo "== Worker with the heuristic judge"
 npx wrangler dev -c .wrangler.offline.jsonc --port 8787 --var TRUST_JUDGE:heuristic --var "TRUST_SPACES_PER_IP:$TRUST_SPACES_PER_IP" --var TRUST_DEV_LOGIN:1 --var "TRUST_SESSION_KEY:ci-$RANDOM-$RANDOM-$RANDOM" > /tmp/trust-heuristic.log 2>&1 &
 PIDS+=($!)
 wait_for http://localhost:8787/ /tmp/trust-heuristic.log
+operator_harness /tmp/trust-operator.log
 
 echo "== End-to-end checks"
 BASE_URL=http://localhost:8787 node test/e2e.mjs
@@ -40,6 +51,7 @@ echo "== Demo and /new turned off (TRUST_DISABLE_DEMO=1, TRUST_DISABLE_NEW=1)"
 npx wrangler dev -c .wrangler.offline.jsonc --port 8790 --var TRUST_JUDGE:heuristic --var TRUST_DISABLE_DEMO:1 --var TRUST_DISABLE_NEW:1 > /tmp/trust-disabled.log 2>&1 &
 PIDS+=($!)
 wait_for http://localhost:8790/ /tmp/trust-disabled.log
+operator_harness /tmp/trust-operator-disabled.log
 BASE_URL=http://localhost:8790 node test/disabled.mjs
 cleanup; PIDS=(); sleep 2
 

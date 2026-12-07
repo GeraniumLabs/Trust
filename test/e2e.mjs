@@ -5,6 +5,9 @@
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:8787";
+// A stand-in for the operator's own Worker (test/operator), bound to Trust's Operator entrypoint:
+// the only way to reach operator powers. Everything at BASE is the public Worker.
+const OPERATOR = process.env.OPERATOR_URL ?? "http://localhost:8789";
 let demo;
 let admin; // this space's admin token
 const tokens = {}; // session id -> agent token
@@ -19,6 +22,11 @@ async function api(method, path, body, token) {
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
+  return { status: res.status, data: await res.json() };
+}
+// The operator's own Worker: same calls, through the Operator entrypoint.
+async function op(method, path, body, headers = {}) {
+  const res = await fetch(`${OPERATOR}/api${path}`, { method, headers: { "content-type": "application/json", ...headers }, body: body ? JSON.stringify(body) : undefined });
   return { status: res.status, data: await res.json() };
 }
 const post = async (p, b) => {
@@ -589,7 +597,7 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
 // ---------- de-identify: client names with punctuation are matched literally ----------
 await test("promote strips client names like C++ Corp and Acme.io, literally", async () => {
   const def = { name: "Punctuated", scopes: [{ id: "cpp", kind: "matter", client: "C++ Corp" }, { id: "acme", kind: "matter", client: "Acme.io" }, { id: "firm", kind: "precedent" }] };
-  const made = (await api("POST", "/spaces", def)).data;
+  const made = (await op("POST", "/spaces", def)).data;
   const s = (await api("POST", `/spaces/${made.space}/sessions`, { scope: "cpp", agent: "intake", supervisor: "Avery" }, made.adminToken)).data;
   const e = (await api("POST", `/spaces/${made.space}/remember`, { title: "C++ Corp's invoices", body: "C++ Corp pays late. Acme.io pays on time; AcmeXio is someone else.", sources: [{ uri: "cpp/ar.md", hash: "c1" }] }, s.token)).data;
   const r = await api("POST", `/spaces/${made.space}/promote`, { scope: "cpp", entry: e.id }, made.adminToken);
@@ -602,7 +610,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
 {
   const def = { name: "Erase", scopes: [{ id: "client-a", kind: "matter", client: "Acme" }, { id: "client-b", kind: "matter", client: "Globex" }, { id: "firm", kind: "precedent" }] };
-  const made = (await api("POST", "/spaces", def)).data;
+  const made = (await op("POST", "/spaces", def)).data;
   const space = made.space;
   const adm = made.adminToken;
   const sa = (await api("POST", `/spaces/${space}/sessions`, { scope: "client-a", agent: "intake", supervisor: "Avery" }, adm)).data;
@@ -620,14 +628,14 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     const pub = (token) => fetch(`${BASE}/api/spaces/${space}/erase`, { method: "POST", headers: { ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ scope: "client-a" }) });
     assert.equal((await pub()).status, 404);
     assert.equal((await pub(adm)).status, 404, "even with the space's admin key");
-    assert.equal((await api("POST", `/spaces/does-not-exist/erase`, { all: true })).status, 404, "unknown space");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "nope" })).status, 404, "unknown scope");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, {})).status, 400, "needs scope or all");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "client-a", all: true })).status, 400, "not both");
+    assert.equal((await op("POST", `/spaces/does-not-exist/erase`, { all: true })).status, 404, "unknown space");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, { scope: "nope" })).status, 404, "unknown scope");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, {})).status, 400, "needs scope or all");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, { scope: "client-a", all: true })).status, 400, "not both");
   });
 
   await test("erasing one scope removes its content everywhere and leaves a tombstone", async () => {
-    const r = (await api("POST", `/spaces/${space}/erase`, { scope: "client-a", actor: "user:avery" })).data;
+    const r = (await op("POST", `/spaces/${space}/erase`, { scope: "client-a", actor: "user:avery" })).data;
     assert.deepEqual(r.erased.map((e) => [e.scope, e.count]), [["client-a", 2]]);
     assert.equal(r.total, 2);
     const rec = (await api("POST", `/spaces/${space}/recall`, { query: "wire cutoff" }, sa.token)).data;
@@ -669,7 +677,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   });
 
   await test("erasing the whole space empties every scope; the space itself stays", async () => {
-    const r = (await api("POST", `/spaces/${space}/erase`, { all: true, actor: "user:avery" })).data;
+    const r = (await op("POST", `/spaces/${space}/erase`, { all: true, actor: "user:avery" })).data;
     assert.deepEqual(r.erased.map((e) => e.scope), ["client-a", "client-b", "firm"]);
     assert.equal(r.total, 2);
     const stats = (await api("GET", `/spaces/${space}/stats`, undefined, adm)).data;
@@ -686,8 +694,8 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   let space, spaceAdmin, sess;
   await test("the operator's own Worker can create a persistent space, with its own scopes and admin token", async () => {
     const def = { name: "Mergery", scopes: [{ id: "mergery", label: "mergery.dev repo", kind: "project" }] };
-    assert.equal((await api("POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
-    const r = (await api("POST", "/spaces", def)).data;
+    assert.equal((await op("POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
+    const r = (await op("POST", "/spaces", def)).data;
     space = r.space;
     spaceAdmin = r.adminToken;
     assert.equal(r.persistent, true);
@@ -710,8 +718,8 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     const pub = (method, path, body, token) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
     assert.equal((await pub("POST", `/spaces/${space}/admin-key`, {})).status, 404, "public requests get a plain 404");
     assert.equal((await pub("POST", `/spaces/${space}/admin-key`, {}, spaceAdmin)).status, 404, "even with the space's own admin key");
-    assert.equal((await api("POST", `/spaces/does-not-exist/admin-key`, {})).status, 404, "unknown space");
-    const r = (await api("POST", `/spaces/${space}/admin-key`, {})).data; // no CF-Connecting-IP: the operator's own Worker
+    assert.equal((await op("POST", `/spaces/does-not-exist/admin-key`, {})).status, 404, "unknown space");
+    const r = (await op("POST", `/spaces/${space}/admin-key`, {})).data; // the operator's own Worker
     assert.equal(r.space, space);
     assert.match(r.adminToken, /^trust_adm_/);
     assert.notEqual(r.adminToken, spaceAdmin);
@@ -728,7 +736,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).status, 401, "public, no token");
     assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, sess.token)).status, 403, "public, an agent's token");
     assert.equal(sess.token_expires_at > Date.now(), true, "sessions still expire by default");
-    const d = (await api("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).data; // no CF-Connecting-IP: the operator's own Worker
+    const d = (await op("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).data; // the operator's own Worker
     assert.match(d.token, /^trust_agt_/);
     assert.equal(d.token_expires_at, null, "a durable token has no expiry");
     const byAdmin = await (await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, spaceAdmin)).json();
@@ -738,9 +746,9 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     const wrote = await mcp(d.token, "tools/call", { name: "memory_remember", arguments: { title: "Durable MCP clients", body: "A hosted MCP client keeps one durable session token.", sources: [{ uri: "docs/mcp.md", hash: "v1" }] } });
     assert.equal(wrote.result.isError, false);
     assert.equal((await pub("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).status, 401, "the public can't end it without a token");
-    assert.equal((await api("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
+    assert.equal((await op("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
     assert.match((await mcp(d.token, "tools/list")).error.message, /revoked/, "the next MCP call is refused");
-    assert.equal((await api("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even internally");
+    assert.equal((await op("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even for the operator");
   });
 
   await test("an admin can add a scope; agents can't", async () => {
@@ -753,7 +761,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
 
   await test("the operator's own Worker can read a space without its admin key, and only read", async () => {
     const ir = { "x-trust-internal-read": "1" };
-    const inside = (method, path, body) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...ir }, body: body ? JSON.stringify(body) : undefined });
+    const inside = (method, path, body) => fetch(`${OPERATOR}/api${path}`, { method, headers: { "content-type": "application/json", ...ir }, body: body ? JSON.stringify(body) : undefined });
     const outside = (path, token) => fetch(`${BASE}/api${path}`, { headers: { ...ir, "cf-connecting-ip": "203.0.113.9", ...(token ? { authorization: `Bearer ${token}` } : {}) } });
     const e = (await api("POST", `/spaces/${space}/remember`, { title: "Notice period is 30 days", body: "The engagement letter sets a 30-day notice period.", sources: [{ uri: "docs/engagement-letter.pdf", hash: "v3" }] }, sess.token)).data;
     for (const p of ["", "/scopes", "/activity", "/graph", `/history/mergery/${e.id}`, `/why/mergery/${e.id}`, `/impact/mergery/${e.id}`, "/conflicts/mergery", "/stats", "/export?format=json", "/export/mergery?format=json"]) {
@@ -761,13 +769,37 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
       assert.equal((await outside(`/spaces/${space}${p}`)).status, 401, `public GET ${p || "/"} still needs the token`);
       assert.equal((await outside(`/spaces/${space}${p}`, spaceAdmin)).status, 200, `public GET ${p || "/"} with the token`);
     }
-    assert.equal((await api("GET", `/spaces/${space}/graph`)).status, 401, "without the header, a local request is not admin");
+    assert.equal((await op("GET", `/spaces/${space}/graph`)).status, 401, "without the header, the operator is not admin");
+    assert.equal((await fetch(`${BASE}/api/spaces/${space}/graph`, { headers: ir })).status, 401, "a public request with the header, and no CF-Connecting-IP, is not admin");
     assert.equal((await inside("GET", `/spaces/${space}/reviews`)).status, 401, "reads outside the list still need the token");
     assert.equal((await inside("POST", `/spaces/${space}/remember`, { title: "x", body: "y" })).status, 401, "internal remember refused");
     assert.equal((await inside("POST", `/spaces/${space}/rollback`, { scope: "mergery", session: sess.id })).status, 401, "internal rollback refused");
     assert.equal((await inside("POST", `/spaces/${space}/retract`, { scope: "mergery", entry: e.id })).status, 401, "internal retract refused");
     assert.equal((await inside("POST", `/spaces/${space}/scopes`, { id: "nope", kind: "project" })).status, 401, "internal scope add refused");
     assert.equal((await inside("DELETE", `/spaces/${space}?confirm=${space}`)).status, 401, "internal delete refused");
+  });
+
+  await test("no public request is the operator, with or without CF-Connecting-IP", async () => {
+    const live = (await op("POST", `/spaces/${space}/sessions`, { scope: "mergery", agent: "keeper", supervisor: "ci" })).data;
+    const routes = [
+      ["POST", "/spaces", { scopes: [{ id: "x", kind: "project" }] }],
+      ["POST", `/spaces/${space}/admin-key`, {}],
+      ["POST", `/spaces/${space}/erase`, { all: true }],
+      ["POST", `/spaces/${space}/sessions`, { scope: "mergery", agent: "x", supervisor: "y", durable: true }],
+      ["POST", `/spaces/${space}/sessions/${live.id}/end`, {}],
+      ...["", "/scopes", "/activity", "/graph", "/conflicts/mergery", "/stats", "/export?format=json"].map((p) => ["GET", `/spaces/${space}${p}`]),
+    ];
+    // No header at all is how a local run, a self-hosted workerd or a header-stripping proxy looks.
+    const looks = { "no CF-Connecting-IP": {}, "a public CF-Connecting-IP": { "cf-connecting-ip": "203.0.113.9" }, "a loopback CF-Connecting-IP": { "cf-connecting-ip": "127.0.0.1" } };
+    for (const [how, h] of Object.entries(looks)) {
+      for (const [method, path, body] of routes) {
+        const r = await fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", "x-trust-internal-read": "1", ...h }, body: body ? JSON.stringify(body) : undefined });
+        assert.ok([401, 403, 404].includes(r.status), `${method} ${path || "/"} with ${how}: ${r.status}`);
+      }
+    }
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "notice period" }, live.token)).status, 200, "the session wasn't ended");
+    assert.equal((await api("GET", `/spaces/${space}/stats`, undefined, spaceAdmin)).data.total > 0, true, "nothing was erased");
+    await op("POST", `/spaces/${space}/sessions/${live.id}/end`, {});
   });
 
   await test("the JSON export pages through a scope with every version and recall", async () => {

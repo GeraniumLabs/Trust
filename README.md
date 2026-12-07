@@ -53,18 +53,20 @@ A space is one Registry Durable Object (sessions, tokens, walls, audit) plus one
 - **Demo spaces** (`POST /api/demo`): the Northwind, Contoso and precedent scopes, deleted after an hour, with an operation cap.
 - **Persistent spaces** (`POST /api/spaces`, signed in with GitHub, or from the operator's own Worker): your own scopes, kept until an admin deletes the space. Scope kinds are `project` (a codebase, say), `matter` (client work, with names stripped on promotion) and `precedent` (at most one; reviewed, de-identified knowledge every scope can read as advisory).
 
-```sh
-# From a Worker with a service binding to Trust (no person signed in); people use /new instead.
-curl -X POST https://trust.example/api/spaces \
-  -d '{"name":"Mergery","scopes":[{"id":"mergery","label":"mergery.dev repo","kind":"project"}]}'
-# -> { "space": "a1b2c3d4e5f6", "adminToken": "trust_adm_...", ... }
+```js
+// From the operator's own Worker, bound to Trust's Operator entrypoint (no person signed in);
+// people use /new instead. In that Worker's wrangler.jsonc:
+//   "services": [{ "binding": "TRUST", "service": "trust", "entrypoint": "Operator" }]
+await env.TRUST.fetch("https://trust/api/spaces", { method: "POST",
+  body: JSON.stringify({ name: "Mergery", scopes: [{ id: "mergery", label: "mergery.dev repo", kind: "project" }] }) });
+// -> { "space": "a1b2c3d4e5f6", "adminToken": "trust_adm_...", ... }
 ```
 
 Every route below works on both, as `/api/demo/:id/...` or `/api/spaces/:id/...`.
 
 **Making one as a person.** Open `/new` and sign in with GitHub. Name the space and it shows the space URL and admin key (once), ready to paste into Mergery's **Settings › Trust** or anything else that talks to Trust. The page lists your spaces, and **New key** issues a fresh admin key for one of them and revokes the old one, so a lost key doesn't lose the space. Trust keeps your GitHub id and login in a signed cookie, and nothing else from GitHub.
 
-**Who can create spaces.** A visitor from the internet needs to be signed in to create a persistent space. Calls from the operator's own Workers over a service binding carry no `CF-Connecting-IP`, which Cloudflare sets on every request from outside, so they may create spaces for their users without a person signed in (Mergery's one-click Trust works this way). Demo spaces stay open to anyone.
+**Who can create spaces.** A visitor from the internet needs to be signed in to create a persistent space. The operator's own Workers may create spaces for their users without a person signed in (Mergery's one-click Trust works this way), but only through the named `Operator` entrypoint: a service binding with `"entrypoint": "Operator"`. That entrypoint is also the only way to `admin-key`, `erase`, start and end sessions without a token, and the internal reads below. The public Worker never grants any of it, whatever a request's headers say (`CF-Connecting-IP` or its absence included), so a self-hosted workerd, `wrangler dev --ip 0.0.0.0` or a proxy that strips headers opens nothing. Locally, `test/operator` is a stand-in operator Worker: run `npx wrangler dev --port 8789` in it next to Trust. Demo spaces stay open to anyone.
 
 **Turning the open site off.** An operator who runs their own front end over a service binding can set `TRUST_DISABLE_DEMO=1` and `TRUST_DISABLE_NEW=1`: `POST /api/demo` and the `/new` page then answer 404, while persistent spaces and every other route keep working. Unset (or any other value), both behave as above.
 
@@ -125,7 +127,7 @@ For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY
 | GET | `graph` | admin | Everything, for the demo's graph view |
 | GET | `stats` | admin, or the signed-in owner | Stored memory count per scope, and the space total. One `COUNT(*)` per scope, cheap to poll |
 
-**Reads for the operator's own Worker.** A `GET` over a service binding (no `CF-Connecting-IP`, the same rule as space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats` and `export`. Every write still needs a real token, and a request from the internet is unchanged, header or not.
+**Reads for the operator's own Worker.** A `GET` through the `Operator` entrypoint (as for space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats` and `export`. Every write still needs a real token, and a request to the public Worker is unchanged, header or not.
 
 ## The judge
 
