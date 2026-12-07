@@ -14,7 +14,9 @@ export TRUST_SPACES_PER_IP=3
 # Sign-in without GitHub, with a throwaway cookie key, so the ownership checks run.
 export TRUST_DEV_LOGIN=1
 PIDS=()
-cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
+# Stop each Worker with its children (npx -> wrangler -> workerd), so a port is free for the next one.
+killtree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
+cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && killtree "$p"; done; }
 trap cleanup EXIT
 
 wait_for() { # url, log file
@@ -25,7 +27,7 @@ wait_for() { # url, log file
 node scripts/offline-config.mjs
 
 echo "== Worker with the heuristic judge"
-npx wrangler dev -c .wrangler.offline.jsonc --port 8787 --var TRUST_JUDGE:heuristic --var "TRUST_SPACES_PER_IP:$TRUST_SPACES_PER_IP" --var TRUST_DEV_LOGIN:1 --var "TRUST_SESSION_KEY:ci-$RANDOM-$RANDOM-$RANDOM" > /tmp/trust-heuristic.log 2>&1 &
+npx wrangler dev -c .wrangler.offline.jsonc --port 8787 --var TRUST_JUDGE:heuristic --var "TRUST_SPACES_PER_IP:$TRUST_SPACES_PER_IP" --var TRUST_DEV_LOGIN:1 --var "TRUST_SESSION_KEY:ci-$RANDOM-$RANDOM-$RANDOM" --var "TRUST_SIGNING_KEY:ci-$RANDOM-$RANDOM-$RANDOM" > /tmp/trust-heuristic.log 2>&1 &
 PIDS+=($!)
 wait_for http://localhost:8787/ /tmp/trust-heuristic.log
 
@@ -42,6 +44,23 @@ PIDS+=($!)
 wait_for http://localhost:8790/ /tmp/trust-disabled.log
 BASE_URL=http://localhost:8790 node test/disabled.mjs
 cleanup; PIDS=(); sleep 2
+
+echo "== Signing keys: none, then A, then a rotation to B"
+KEY_A="ci-a-$RANDOM-$RANDOM-$RANDOM"
+KEY_B="ci-b-$RANDOM-$RANDOM-$RANDOM"
+# A port per phase, so a test never reaches the previous phase's Worker. Phases a and b share
+# the local storage under .wrangler/state, so b sees what a signed.
+signing_phase() { # phase, port, extra --var arguments...
+  local phase=$1 port=$2 log=/tmp/trust-signing-$1.log; shift 2
+  npx wrangler dev -c .wrangler.offline.jsonc --port "$port" --var TRUST_JUDGE:heuristic "$@" > "$log" 2>&1 &
+  PIDS+=($!)
+  wait_for "http://localhost:$port/" "$log"
+  BASE_URL="http://localhost:$port" PHASE=$phase node test/signing.mjs
+  cleanup; PIDS=(); sleep 2
+}
+signing_phase nokey 8791
+signing_phase a 8792 --var "TRUST_SIGNING_KEY:$KEY_A"
+signing_phase b 8793 --var "TRUST_SIGNING_KEY:$KEY_B" --var "TRUST_SIGNING_KEY_PREVIOUS:$KEY_A"
 
 echo "== Oracle eval"
 unset TRUST_SPACES_PER_IP TRUST_DEV_LOGIN

@@ -15,7 +15,20 @@ const TRUST_RANK: Record<TrustTier, number> = { unverified: 0, sourced: 1, revie
 const NEIGHBOURS = 5;
 
 interface ScopeEnv extends JudgeEnv {
+  // HMAC key for memory signatures (`wrangler secret put TRUST_SIGNING_KEY`). Unset, nothing is signed
+  // and every verify answers valid: false: there is no built-in fallback key.
   TRUST_SIGNING_KEY?: string;
+  // The key before the last rotation: signatures made with it still verify until the memory is next
+  // changed (and so re-signed with the current key).
+  TRUST_SIGNING_KEY_PREVIOUS?: string;
+}
+
+const NO_KEY = "No signing key is configured (TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
+
+/** A short, public id for a signing key, so a signature says which key made it. */
+async function keyId(key: string) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`trust-signing-key-id:${key}`));
+  return [...new Uint8Array(d)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export class Scope extends DurableObject<ScopeEnv> {
@@ -23,6 +36,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   private fts = false;
   private judgeImpl: Judge | null = null;
   private secondImpl: Judge | null | undefined;
+  // Entries whose status changed since they were last signed; signPending() re-signs them.
+  private unsigned = new Set<string>();
 
   private get judge(): Judge {
     return (this.judgeImpl ??= makeJudge(this.env));
@@ -189,8 +204,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       if (this.fts) sql.exec(`INSERT INTO entries_fts (id, title, body) VALUES (?, ?, ?)`, id, input.title, input.body);
     });
     // Attestation: sign the entry with its origin and the exact source versions it cites.
-    const signature = await this.sign(this.get(id)!);
-    sql.exec(`UPDATE entries SET signature = ? WHERE id = ?`, signature, id);
+    await this.resign(id);
 
     // 2. Contradiction with another session's memory: both become contested and go to review.
     const actions = new Map<string, string>();
@@ -216,6 +230,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     }
     this.recordRelations(id, pairs, actions);
     const notes = await this.noteUnsure(id, input, pairs.filter((p) => !actions.has(p.c.id)));
+    await this.signPending();
     await this.touchTtl();
     return { ...this.get(id)!, unsure: notes };
   }
@@ -279,6 +294,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     const sql = this.ctx.storage.sql;
     sql.exec(`INSERT INTO relations (a, b, relation, confidence, judge, fallback, ms, action, at) VALUES (?, ?, ?, 1, ?, NULL, 0, ?, ?)`, entry, other, relation, by, action, Date.now());
     sql.exec(`UPDATE unsure SET status = 'decided', decided_by = ?, decision = ? WHERE status = 'open' AND ((entry = ? AND other = ?) OR (entry = ? AND other = ?))`, by, relation, entry, other, other, entry);
+    await this.signPending();
     await this.touchTtl();
     return { action, entry: this.get(entry), other: this.get(other) };
   }
@@ -370,7 +386,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, e.status, e.body, o.agent,
         `corroborated by ${o.agent} (${o.session}, step ${o.step ?? 0}): "${input.title}" (${j.judge}, ${j.confidence.toFixed(2)})`, now);
     });
-    sql.exec(`UPDATE entries SET signature = ? WHERE id = ?`, await this.sign(this.get(id)!), id);
+    await this.resign(id);
     await this.touchTtl();
     return this.get(id)!;
   }
@@ -387,26 +403,55 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // ---------- attestation ----------
 
+  // The signed form covers what a reader relies on: content, origin, sources, lineage, and the
+  // memory's kind, status and trust, so a signature stops matching if any of them is changed.
   private canonical(e: Entry) {
     return JSON.stringify({
-      id: e.id, title: e.title, body: e.body, origin: e.origin, derivation: e.derivation,
+      id: e.id, kind: e.kind, title: e.title, body: e.body, status: e.status, trust: e.trust, origin: e.origin, derivation: e.derivation,
       sources: e.sources.map((s) => ({ uri: s.uri, hash: s.hash ?? null })), parents: e.parents,
       ...(e.corroborations?.length ? { corroborations: e.corroborations.map((c) => ({ agent: c.agent, session: c.session, step: c.step, at: c.at })) } : {}),
     });
   }
 
-  private async sign(e: Entry) {
-    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(this.env.TRUST_SIGNING_KEY || "trust-demo-signing-key"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(this.canonical(e)));
+  private async hmac(key: string, e: Entry) {
+    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(this.canonical(e)));
     return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  /** `<key id>:<hex HMAC-SHA256>` with the current key, or null when no key is configured. */
+  private async sign(e: Entry) {
+    const key = this.env.TRUST_SIGNING_KEY;
+    if (!key) return null;
+    return `${await keyId(key)}:${await this.hmac(key, e)}`;
+  }
+
+  /** Sign an entry as it is now stored. */
+  private async resign(id: string) {
+    const e = this.get(id);
+    if (e) this.ctx.storage.sql.exec(`UPDATE entries SET signature = ? WHERE id = ?`, await this.sign(e), id);
+    this.unsigned.delete(id);
+  }
+
+  /** Re-sign every entry whose status changed since it was signed. */
+  private async signPending() {
+    for (const id of [...this.unsigned]) await this.resign(id);
   }
 
   async verify(id: string) {
     this.init();
     const e = this.get(id);
     if (!e) return { id, valid: false, reason: "unknown entry" };
-    const expected = await this.sign(e);
-    return { id, valid: expected === e.signature, signature: e.signature };
+    if (!this.env.TRUST_SIGNING_KEY) return { id, valid: false, reason: NO_KEY, signature: e.signature ?? null };
+    const [kid, sig] = (e.signature ?? "").split(":");
+    if (!sig) return { id, valid: false, reason: e.signature ? "signed before signatures carried a key id; it is re-signed on its next change" : "not signed", signature: e.signature ?? null };
+    const keys = [this.env.TRUST_SIGNING_KEY, this.env.TRUST_SIGNING_KEY_PREVIOUS].filter((k): k is string => !!k);
+    for (const key of keys) {
+      if ((await keyId(key)) !== kid) continue;
+      const valid = (await this.hmac(key, e)) === sig;
+      return { id, valid, kid, signature: e.signature, ...(valid ? {} : { reason: "the memory changed after it was signed" }) };
+    }
+    return { id, valid: false, kid, signature: e.signature, reason: `signed with a key this server doesn't hold (${kid})` };
   }
 
   // ---------- conflicts ----------
@@ -430,6 +475,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     this.setStatus(keep, "active", reviewer, why);
     this.setStatus(drop, "retracted", reviewer, why);
     sql.exec(`UPDATE conflicts SET status = 'resolved', resolution = ?, reviewer = ? WHERE id = ?`, decision, reviewer, cid);
+    await this.signPending();
     return { conflict: cid, decision, kept: keep, retracted: drop };
   }
 
@@ -452,6 +498,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       return st === "active" || st === "contested";
     });
     const changed = this.setStatus(affected, "stale", actor, `source changed: ${uri} is now ${newHash}`);
+    await this.signPending();
     return { source: uri, newHash, direct, flagged: changed, recalledBy: this.sessionsThatRecalled(changed) };
   }
 
@@ -466,8 +513,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       sql.exec(`INSERT OR IGNORE INTO entry_sources VALUES (?, ?)`, id, sid);
     }
     const changed = this.setStatus([id], "active", actor, "re-verified against current sources");
-    const e = this.get(id)!;
-    sql.exec(`UPDATE entries SET signature = ? WHERE id = ?`, await this.sign(e), id);
+    await this.resign(id);
     return { id, reverified: changed.length > 0, entry: this.get(id) };
   }
 
@@ -480,6 +526,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     const files: { path: string; content: string }[] = [];
     for (const r of sql.exec(`SELECT id FROM entries ORDER BY created_at`).toArray() as any[]) {
       const e = this.get(r.id)!;
+      const sig = (e.signature ?? "").split(":");
       const fm = [
         "---",
         `type: ${y(e.kind)}`,
@@ -502,7 +549,8 @@ export class Scope extends DurableObject<ScopeEnv> {
         `  updated: ${new Date(e.updated_at).toISOString()}`,
         `attestation:`,
         `  alg: HMAC-SHA256`,
-        `  signature: ${e.signature}`,
+        `  kid: ${y(sig[1] ? sig[0] : null)}`,
+        `  signature: ${y(sig[1] ?? null)}`,
         "---",
         "",
         e.body,
@@ -554,6 +602,7 @@ export class Scope extends DurableObject<ScopeEnv> {
         sql.exec(`UPDATE entries SET status = ?, version = ?, updated_at = ? WHERE id = ?`, status, v, now, id);
         sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, status, e.body, actor, note, now);
         changed.push(id);
+        this.unsigned.add(id);
       }
     });
     return changed;
@@ -561,7 +610,9 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   async retract(id: string, actor: string, reason: string) {
     this.init();
-    return this.setStatus([id], "retracted", actor, reason);
+    const changed = this.setStatus([id], "retracted", actor, reason);
+    await this.signPending();
+    return changed;
   }
 
   // Everything derived from these entries, transitively.
@@ -599,6 +650,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       .map((r: any) => r.id as string);
     const affected = this.descendants(direct);
     const changed = this.setStatus(affected, "quarantined", actor, `source removed: ${uri}`);
+    await this.signPending();
     return { source: uri, direct, affected, quarantined: changed, recalledBy: this.sessionsThatRecalled(affected) };
   }
 
@@ -608,6 +660,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     const written = this.ctx.storage.sql.exec(`SELECT id FROM entries WHERE origin_session = ?`, session).toArray().map((r: any) => r.id as string);
     const affected = this.descendants(written);
     const changed = this.setStatus(affected, "quarantined", actor, `session rolled back: ${session}`);
+    await this.signPending();
     return { session, written, affected, quarantined: changed, recalledBy: this.sessionsThatRecalled(affected) };
   }
 

@@ -177,7 +177,8 @@ await test("secrets are rejected, never stored", async () => {
 await test("every entry is signed over its origin and source versions", async () => {
   const v = (await get(`/verify/northwind/${e1.id}`)).data;
   assert.equal(v.valid, true);
-  assert.match(v.signature, /^[0-9a-f]{64}$/);
+  assert.match(v.signature, /^[0-9a-f]{8}:[0-9a-f]{64}$/, "the signature names the key that made it");
+  assert.equal(v.kid, v.signature.split(":")[0]);
 });
 
 let conflictId, s4, contra;
@@ -198,6 +199,8 @@ await test("two sessions that disagree are both marked contested", async () => {
   const rec = (await post("/recall", { session: s1.id, query: "invoice totals money round", step: 16 })).data;
   const flagged = rec.results.find((x) => x.id === e2.id);
   assert.ok(flagged && flagged.status === "contested", "contested entries are still recalled, flagged");
+  // The signature covers status, so both are re-signed as contested.
+  for (const id of [contra.id, e2.id]) assert.equal((await get(`/verify/northwind/${id}`)).data.valid, true, `${id} re-signed when contested`);
 });
 
 await test("a reviewer resolves the conflict, and the decision is history", async () => {
