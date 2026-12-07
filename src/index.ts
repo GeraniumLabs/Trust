@@ -339,6 +339,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
       const spaceScopes = await reg.scopes();
       const scopeDef = (id: string) => spaceScopes.find((x) => x.id === id);
+      const requireScope = (id: unknown): Response | null => (typeof id === "string" && scopeDef(id) ? null : fail("Unknown scope", 404));
       const precedent = spaceScopes.find((x) => x.kind === "precedent")?.id ?? null;
 
       // GET /api/spaces/:id -> the space and its scopes; DELETE -> delete it and all its memory.
@@ -429,6 +430,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "relations": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(parts[4]); if (bad) return bad; }
           return json(await scopeStub(parts[4]).relations());
         }
 
@@ -470,6 +472,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "remove-source": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).removeBySource(body.uri, "admin");
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
           await reg.logEvent("admin", "remove_source", body.scope, "ok", `${body.uri}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
@@ -478,6 +481,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "rollback": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).rollbackSession(body.session, "admin");
           await reg.logEvent("admin", "rollback_session", body.scope, "ok", `${body.session}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
           return json(out);
@@ -490,6 +494,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "promote": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const entry = await scopeStub(body.scope).getEntry(body.entry);
           if (!entry) return fail("Unknown entry", 404);
           if (!precedent) return fail("This space has no precedent scope to promote into.", 400);
@@ -543,6 +548,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "source-changed": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           // Without both, nothing can be compared and the call would flag nothing yet answer 200.
           if (typeof body.uri !== "string" || !body.uri || typeof body.hash !== "string" || !body.hash) return fail("source-changed needs a uri and the new hash", 400);
           const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch");
@@ -553,12 +559,17 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
 
         case "reverify": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           return json(await scopeStub(body.scope).reverify(body.entry, body.reviewer ?? "reviewer", body.sources ?? []));
         }
 
         case "conflicts": {
           { const denied = needAdmin(); if (denied) return denied; }
-          if (req.method === "GET") return json(await scopeStub(parts[4]).conflicts());
+          if (req.method === "GET") {
+            { const bad = requireScope(parts[4]); if (bad) return bad; }
+            return json(await scopeStub(parts[4]).conflicts());
+          }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).resolveConflict(parts[4], body.decision, body.reviewer ?? "reviewer", body.note ?? "");
           await reg.logEvent(body.reviewer ?? "reviewer", "resolve_conflict", body.scope, "ok", `${parts[4]}: ${body.decision}`);
           return json(out);
