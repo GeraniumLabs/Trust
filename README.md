@@ -84,13 +84,18 @@ npx wrangler secret put TRUST_SESSION_KEY   # any long random string; signs the 
 
 For local development, run with `--var TRUST_DEV_LOGIN:1 --var TRUST_SESSION_KEY:<anything>` and sign in at `/auth/dev?login=<name>`.
 
-**Setting up signing.** Every memory is signed (HMAC-SHA256) over its content, origin, sources, lineage, kind, status and trust, and `verify` checks it. Set the key as a secret before you deploy:
+**Setting up signing.** Every memory is signed (HMAC-SHA256) over its content, origin, sources, lineage, kind, status and trust, and `verify` checks it. Each space signs with its own key: a random key made when the space is created, kept in the space's own storage only wrapped (AES-256-GCM) under a master key, `TRUST_KEK`. The master key is the one secret to set, and to back up outside Cloudflare: losing it makes every space's key unreadable. Keep it in Cloudflare Secrets Store and bind it to the Worker by name, or set it as a plain Worker secret:
 
-```sh
-npx wrangler secret put TRUST_SIGNING_KEY   # a long random string, e.g. `openssl rand -hex 32`
+```jsonc
+// wrangler.jsonc: a Secrets Store secret, created first with `npx wrangler secrets-store secret create`
+"secrets_store_secrets": [{ "binding": "TRUST_KEK", "store_id": "<store id>", "secret_name": "trust-kek-prod" }]
 ```
 
-There is no built-in key: without `TRUST_SIGNING_KEY` nothing is signed and `verify` answers `valid: false` with the reason. A signature reads `<key id>:<hmac>`, where the key id is a short hash of the key. To rotate, move the old key to `TRUST_SIGNING_KEY_PREVIOUS` and put the new one in `TRUST_SIGNING_KEY`: old signatures keep verifying, and each memory is re-signed with the new key the next time it changes. Memories signed before key ids existed report `valid: false` until they next change. For local development, add `--var TRUST_SIGNING_KEY:<anything>`.
+```sh
+npx wrangler secret put TRUST_KEK   # or a plain Worker secret: a long random string, e.g. `openssl rand -hex 32`
+```
+
+No route ever returns a space's key, and a leaked key forges memories in its own space only. Without a keyring, a space signs with the older server-wide key, `TRUST_SIGNING_KEY`, if one is set; there is no built-in key, and with neither, nothing is signed and `verify` answers `valid: false` with the reason. A space made before keyrings gets its own key on its first write once `TRUST_KEK` is set, and `TRUST_SIGNING_KEY` (and `TRUST_SIGNING_KEY_PREVIOUS`) join its keyring as previous keys, so what they signed keeps verifying; the operator's re-sign (below) then moves it onto the space's key, and once every space is moved the server keys can be removed. A space that has a keyring is never signed with the server key, even when `TRUST_KEK` is missing. A signature reads `<key id>:<hmac>`, where the key id is a short hash of the key. To rotate the server key, move the old key to `TRUST_SIGNING_KEY_PREVIOUS` and put the new one in `TRUST_SIGNING_KEY`: old signatures keep verifying, and each memory is re-signed with the new key the next time it changes. Memories signed before key ids existed report `valid: false` until they next change. For local development, add `--var TRUST_KEK:<anything>` (or `--var TRUST_SIGNING_KEY:<anything>`).
 
 **Recovering after a rotation or a lost key.** `verify` gives a `code` whenever a signature isn't valid: `no_key`, `unsigned`, `legacy`, `unknown_key` (signed with a key this server doesn't hold) or `tampered` (the key is held, but the memory changed after it was signed). The operator's own Worker can re-sign a space with `POST /api/spaces/:id/resign` and `{ "scope": "<id>" }` or `{ "all": true }`, plus an `actor`. Memories signed with `TRUST_SIGNING_KEY_PREVIOUS` are re-signed with the current key, so after one run the previous key can be removed. Memories whose signature can't be checked (`unknown_key`, `legacy`, `unsigned`) are re-signed only with `"acceptUnverified": true`, and each gets a history entry naming who vouched for it. `tampered` memories are never re-signed, only listed. Public requests to this route get a plain 404.
 

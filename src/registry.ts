@@ -3,8 +3,9 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
+import { importWrappedKey, keks, newWrappedKey, type KeyEnv, type WrappedKey } from "./keys";
 
-export interface RegistryEnv {
+export interface RegistryEnv extends KeyEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
 }
@@ -51,6 +52,8 @@ export class Registry extends DurableObject<RegistryEnv> {
     sql.exec(`CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, session TEXT, ref TEXT, title TEXT, at INTEGER)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT, session TEXT, created_at INTEGER, expires_at INTEGER, revoked_at INTEGER)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS audit (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, scope TEXT, outcome TEXT, detail TEXT)`);
+    // The space's signing keys, each wrapped under the master key (see keys.ts). Never returned unwrapped.
+    sql.exec(`CREATE TABLE IF NOT EXISTS signing_keys (kid TEXT PRIMARY KEY, alg TEXT, state TEXT, wrapped TEXT, kek_id TEXT, created_at INTEGER, changed_at INTEGER, by TEXT)`);
     this.ready = true;
   }
 
@@ -81,7 +84,49 @@ export class Registry extends DurableObject<RegistryEnv> {
     const adminToken = newToken("adm");
     sql.exec(`INSERT INTO tokens VALUES (?, 'admin', NULL, ?, NULL, NULL)`, await hashToken(adminToken), Date.now());
     this.log("admin", "setup", "", "ok", "space created; admin token issued");
+    // The space's own signing key, made now when a master key is configured.
+    await this.ensureKeyring("setup");
     return { scopes: await this.scopes(), adminToken };
+  }
+
+  /** This space's id: the name its Registry was reached by. */
+  private get space() {
+    return this.ctx.id.name ?? "";
+  }
+
+  /** The space's signing keys, wrapped. Read-only: an empty list means the space has no keyring yet. */
+  async keyring(): Promise<WrappedKey[]> {
+    this.init();
+    return this.ctx.storage.sql.exec(`SELECT kid, alg, state, wrapped, kek_id, created_at FROM signing_keys ORDER BY created_at`).toArray() as any;
+  }
+
+  /**
+   * Give the space a keyring if it has none and a master key is configured: a new random key as
+   * current. A space created before keyrings gets one on its first write (or a re-sign), and then
+   * the server-wide TRUST_SIGNING_KEY (and its previous key) join it as previous, so what they
+   * signed keeps verifying until it is re-signed. A new space never holds the server key.
+   * Returns the keyring, which stays empty without a master key.
+   */
+  async ensureKeyring(by: string): Promise<WrappedKey[]> {
+    this.init();
+    const existing = await this.keyring();
+    if (existing.length || !this.space || !(await this.exists())) return existing;
+    const [kek] = await keks(this.env);
+    if (!kek) return existing;
+    const keys = [await newWrappedKey(kek, this.space, "current")];
+    for (const legacy of by === "setup" ? [] : [this.env.TRUST_SIGNING_KEY, this.env.TRUST_SIGNING_KEY_PREVIOUS]) {
+      if (!legacy) continue;
+      const k = await importWrappedKey(kek, this.space, legacy, "previous");
+      if (!keys.some((x) => x.kid === k.kid)) keys.push(k);
+    }
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const k of keys) sql.exec(`INSERT OR IGNORE INTO signing_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, k.kid, k.alg, k.state, k.wrapped, k.kek_id, k.created_at, now, by);
+    });
+    const imported = keys.slice(1).map((k) => k.kid);
+    this.log(by, "signing_key", "", "ok", `space signing key ${keys[0].kid} created${imported.length ? `; server key ${imported.join(", ")} kept as previous` : ""}`);
+    return this.keyring();
   }
 
   /** The signed-in person who created this space, if one did. */

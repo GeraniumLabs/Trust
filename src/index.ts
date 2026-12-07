@@ -6,10 +6,11 @@ import { Registry, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
+import { keks, type KeyEnv } from "./keys";
 
 export { Registry, Scope };
 
-interface Env extends AuthEnv {
+interface Env extends AuthEnv, KeyEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
   ASSETS: Fetcher;
@@ -23,7 +24,6 @@ interface Env extends AuthEnv {
   // makes the /new page answer 404. Unset (or any other value), both keep today's behaviour.
   TRUST_DISABLE_DEMO?: string;
   TRUST_DISABLE_NEW?: string;
-  TRUST_SIGNING_KEY?: string; // see Scope: resign needs it set
 }
 
 const DEMO_SCOPES: ScopeDef[] = [
@@ -290,7 +290,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const space = parts[2];
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
-        if (!env.TRUST_SIGNING_KEY) return fail("No signing key is configured (TRUST_SIGNING_KEY): set one before re-signing.", 409);
+        if (!env.TRUST_SIGNING_KEY && !(await keks(env)).length) return fail("No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY): set one before re-signing.", 409);
         const all = body.all === true;
         if (all === (typeof body.scope === "string")) return fail("resign needs either { scope } or { all: true }", 400);
         const defs = await reg.scopes();

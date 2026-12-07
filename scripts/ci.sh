@@ -74,6 +74,10 @@ signing_phase nokey 8791
 signing_phase a 8792 --var "TRUST_SIGNING_KEY:$KEY_A"
 signing_phase b 8793 --var "TRUST_SIGNING_KEY:$KEY_B" --var "TRUST_SIGNING_KEY_PREVIOUS:$KEY_A"
 signing_phase c 8794 --var "TRUST_SIGNING_KEY:$KEY_C"
+echo "== Per-space keys: a master key added (spaces get their own keys), then the master key missing"
+KEK="ci-kek-$RANDOM-$RANDOM-$RANDOM"
+signing_phase d 8795 --var "TRUST_SIGNING_KEY:$KEY_C" --var "TRUST_KEK:$KEK"
+signing_phase e 8796 --var "TRUST_SIGNING_KEY:$KEY_C"
 
 echo "== Oracle eval"
 unset TRUST_SPACES_PER_IP TRUST_DEV_LOGIN

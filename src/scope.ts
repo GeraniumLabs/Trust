@@ -4,6 +4,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
+import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TTL_MS = 60 * 60 * 1000;
@@ -14,21 +15,24 @@ const TRUST_RANK: Record<TrustTier, number> = { unverified: 0, sourced: 1, revie
 
 const NEIGHBOURS = 5;
 
-interface ScopeEnv extends JudgeEnv {
-  // HMAC key for memory signatures (`wrangler secret put TRUST_SIGNING_KEY`). Unset, nothing is signed
-  // and every verify answers valid: false: there is no built-in fallback key.
-  TRUST_SIGNING_KEY?: string;
-  // The key before the last rotation: signatures made with it still verify until the memory is next
-  // changed (and so re-signed with the current key).
-  TRUST_SIGNING_KEY_PREVIOUS?: string;
+interface ScopeEnv extends JudgeEnv, KeyEnv {
+  // Memories are signed with the space's own key, from its keyring in the Registry (see keys.ts),
+  // when TRUST_KEK (the master key) is configured. A space without a keyring yet signs with
+  // TRUST_SIGNING_KEY, the server-wide key, and verifies with it and TRUST_SIGNING_KEY_PREVIOUS.
+  // With neither, nothing is signed and every verify answers valid: false: there is no built-in key.
+  REGISTRY: DurableObjectNamespace;
 }
 
-const NO_KEY = "No signing key is configured (TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
+const NO_KEY = "No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
+const KEK_MISSING = "This space has its own signing keys, but the master key that unwraps them (TRUST_KEK) isn't configured here, so this server can't sign or verify its memories.";
 
-/** A short, public id for a signing key, so a signature says which key made it. */
-async function keyId(key: string) {
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`trust-signing-key-id:${key}`));
-  return [...new Uint8Array(d)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
+/** The keys this scope signs and verifies with: its space's keyring, or the server key. */
+interface Keys {
+  current: SigningKey | null;
+  byKid: Map<string, SigningKey>;
+  revoked: Set<string>;
+  source: "keyring" | "server";
+  missing?: string; // why there is no current key
 }
 
 export class Scope extends DurableObject<ScopeEnv> {
@@ -38,6 +42,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   private secondImpl: Judge | null | undefined;
   // Entries whose status changed since they were last signed; signPending() re-signs them.
   private unsigned = new Set<string>();
+  // The space's keyring, unwrapped, for this object's lifetime. reloadKeys() drops it after a rotation.
+  private keyCache: Keys | null = null;
 
   private get judge(): Judge {
     return (this.judgeImpl ??= makeJudge(this.env));
@@ -413,17 +419,65 @@ export class Scope extends DurableObject<ScopeEnv> {
     });
   }
 
-  private async hmac(key: string, e: Entry) {
-    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(this.canonical(e)));
-    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  /** This scope's space: Scopes are reached by the name "<space>:<scope>". */
+  private get space() {
+    return (this.ctx.id.name ?? "").split(":")[0];
   }
 
-  /** `<key id>:<hex HMAC-SHA256>` with the current key, or null when no key is configured. */
+  /**
+   * The keys to sign and verify with. A space with a keyring uses only its own keys. One without
+   * uses the server key, until its first write (`create`) gives it a keyring when TRUST_KEK is set;
+   * reads never create one.
+   */
+  private async keys(create: boolean): Promise<Keys> {
+    if (this.keyCache) return this.keyCache;
+    let ring: WrappedKey[] = [];
+    if (this.space) {
+      const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName(this.space)) as any;
+      ring = create ? await reg.ensureKeyring("first-write") : await reg.keyring();
+    }
+    if (ring.length) {
+      const all = await keks(this.env);
+      const out: Keys = { current: null, byKid: new Map(), revoked: new Set(), source: "keyring" };
+      for (const k of ring) {
+        if (k.state === "revoked") { out.revoked.add(k.kid); continue; }
+        const raw = await unwrap(all, this.space, k);
+        if (!raw) continue; // wrapped under a master key this server doesn't hold
+        const sk = { kid: k.kid, state: k.state, key: await hmacKey(raw) };
+        out.byKid.set(k.kid, sk);
+        if (k.state === "current") out.current = sk;
+      }
+      if (!out.current) out.missing = all.length ? "the space's current signing key can't be unwrapped with the master key held here (TRUST_KEK)" : KEK_MISSING;
+      else this.keyCache = out;
+      return out;
+    }
+    const out: Keys = { current: null, byKid: new Map(), revoked: new Set(), source: "server", missing: NO_KEY };
+    for (const [key, state] of [[this.env.TRUST_SIGNING_KEY, "current"], [this.env.TRUST_SIGNING_KEY_PREVIOUS, "previous"]] as const) {
+      if (!key) continue;
+      const sk = { kid: await keyId(key), state, key: await hmacKey(key) } as SigningKey;
+      if (!out.byKid.has(sk.kid)) out.byKid.set(sk.kid, sk);
+      if (state === "current") { out.current = sk; out.missing = undefined; }
+    }
+    return out;
+  }
+
+  /** Forget the unwrapped keys, so the next sign or verify reads the keyring again (after a rotation). */
+  async reloadKeys() {
+    this.keyCache = null;
+  }
+
+  /** Which keys this scope uses, for the operator: kids and states, never key material. */
+  async signingKeys() {
+    this.init();
+    const k = await this.keys(false);
+    return { source: k.source, current: k.current?.kid ?? null, verifies: [...k.byKid.keys()], revoked: [...k.revoked], ...(k.missing ? { reason: k.missing } : {}) };
+  }
+
+  /** `<key id>:<hex HMAC-SHA256>` with the current key, or null when there is none. */
   private async sign(e: Entry) {
-    const key = this.env.TRUST_SIGNING_KEY;
-    if (!key) return null;
-    return `${await keyId(key)}:${await this.hmac(key, e)}`;
+    const { current } = await this.keys(true);
+    if (!current) return null;
+    return `${current.kid}:${await hmacHex(current.key, this.canonical(e))}`;
   }
 
   /** Sign an entry as it is now stored. */
@@ -440,29 +494,32 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   /**
    * Check an entry's signature. `code` says why it isn't valid, for code that acts on it:
-   * no_key (this server has no TRUST_SIGNING_KEY), unsigned, legacy (signed before key ids),
-   * unknown_key (signed with a key this server doesn't hold: lost, or rotated out), or
-   * tampered (the key is held but the memory changed after it was signed).
+   * no_key (no key to check with), unsigned, legacy (signed before key ids), revoked_key (signed
+   * with a key the space revoked), unknown_key (signed with a key this space doesn't hold: lost,
+   * or rotated out), or tampered (the key is held but the memory changed after it was signed).
    */
   private async check(e: Entry) {
     const signature = e.signature ?? null;
-    if (!this.env.TRUST_SIGNING_KEY) return { valid: false, code: "no_key", reason: NO_KEY, signature };
+    const keys = await this.keys(false);
+    if (!keys.byKid.size && !keys.revoked.size) return { valid: false, code: "no_key", reason: keys.missing ?? NO_KEY, signature };
     const [kid, sig] = (e.signature ?? "").split(":");
     if (!sig) {
       return e.signature
         ? { valid: false, code: "legacy", reason: "signed before signatures carried a key id; it is re-signed on its next change", signature }
         : { valid: false, code: "unsigned", reason: "not signed", signature };
     }
-    const current = this.env.TRUST_SIGNING_KEY;
-    for (const key of [current, this.env.TRUST_SIGNING_KEY_PREVIOUS].filter((k): k is string => !!k)) {
-      if ((await keyId(key)) !== kid) continue;
-      if ((await this.hmac(key, e)) === sig) return { valid: true, code: key === current ? "current" : "previous", kid, signature };
-      return { valid: false, code: "tampered", kid, signature, reason: "the memory changed after it was signed" };
+    if (keys.revoked.has(kid)) {
+      return { valid: false, code: "revoked_key", kid, signature, reason: `signed with a key this space revoked (${kid}). An operator can re-sign the space to vouch for it.` };
     }
-    return {
-      valid: false, code: "unknown_key", kid, signature,
-      reason: `signed with a key this server doesn't hold (${kid}): it was lost or rotated out. An operator can re-sign the space to recover.`,
-    };
+    const k = keys.byKid.get(kid);
+    if (!k) {
+      return {
+        valid: false, code: "unknown_key", kid, signature,
+        reason: `signed with a key this server doesn't hold (${kid}): it was lost or rotated out. An operator can re-sign the space to recover.`,
+      };
+    }
+    if ((await hmacHex(k.key, this.canonical(e))) === sig) return { valid: true, code: k.state === "current" ? "current" : "previous", kid, signature };
+    return { valid: false, code: "tampered", kid, signature, reason: "the memory changed after it was signed" };
   }
 
   async verify(id: string) {
@@ -476,8 +533,9 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   /**
    * Re-sign this scope's memories under the current key, after a rotation or a lost key (operator only).
-   * - Signed with the previous key: re-signed, so TRUST_SIGNING_KEY_PREVIOUS can then be removed.
-   * - Signed with an unknown key, before key ids, or not at all: re-signed only with `acceptUnverified`,
+   * - Signed with a previous key (the space's, or the server key before keyrings): re-signed, so
+   *   that key can then be dropped.
+   * - Signed with an unknown or revoked key, before key ids, or not at all: re-signed only with `acceptUnverified`,
    *   because nothing can show they weren't changed meanwhile. Each one's history records who vouched
    *   for it and why.
    * - Tampered (changed after a held key signed it): never re-signed, only listed for review.
@@ -485,7 +543,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   async resignAll(actor: string, acceptUnverified: boolean) {
     this.init();
     const sql = this.ctx.storage.sql;
-    if (!this.env.TRUST_SIGNING_KEY) throw new Error(NO_KEY);
+    const keys = await this.keys(true);
+    if (!keys.current) throw new Error(keys.missing ?? NO_KEY);
     const ids = (sql.exec(`SELECT id FROM entries ORDER BY rowid`).toArray() as any[]).map((r) => r.id as string);
     const out = { resigned: [] as string[], vouched: [] as string[], skipped: [] as { id: string; code: string }[], tampered: [] as string[], current: 0 };
     for (const id of ids) {
