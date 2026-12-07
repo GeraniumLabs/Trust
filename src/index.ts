@@ -59,7 +59,10 @@ function deidentify(text: string, clients: string[]) {
   const removed: string[] = [];
   let out = text;
   for (const c of clients.filter(Boolean)) {
-    const re = new RegExp(`\\b${c}(['’]s)?\\b`, "gi");
+    // Escape the name, and use lookarounds instead of \b, which misfires on names that start or
+    // end in punctuation ("C++ Corp", ".io").
+    const name = c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${name}(['’]s)?(?![\\p{L}\\p{N}_])`, "giu");
     out = out.replace(re, (m) => {
       removed.push(m);
       return m.toLowerCase().endsWith("s") && /['’]s$/i.test(m) ? "the client's" : "the client";
@@ -187,12 +190,10 @@ const handler = {
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST" && env.TRUST_DISABLE_DEMO === "1") {
         return fail("Not found", 404);
       }
-      if ((parts[1] === "demo" || parts[1] === "spaces") && parts.length === 2 && req.method === "POST") {
-        const limited = await creationLimit(req, env, parts[1] === "spaces" ? user : null);
-        if (limited) return limited;
-      }
       // POST /api/demo -> a throwaway demo space (an hour, capped).
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST") {
+        const limited = await creationLimit(req, env, null);
+        if (limited) return limited;
         const id = crypto.randomUUID().slice(0, 8);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const { adminToken } = await reg.setup(DEMO_SCOPES);
@@ -205,6 +206,10 @@ const handler = {
         if (!defs.length || defs.length > 50) return fail("a space needs 1 to 50 scopes", 400);
         if (new Set(defs.map((d: ScopeDef) => d.id)).size !== defs.length) return fail("scope ids must be unique", 400);
         if (defs.filter((d: ScopeDef) => d.kind === "precedent").length > 1) return fail("a space has at most one precedent scope", 400);
+        // Count against the creation limits only once the request is valid, so a malformed POST
+        // doesn't use up a visitor's (or the server's) quota.
+        const limited = await creationLimit(req, env, user);
+        if (limited) return limited;
         const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const name = body.name ? String(body.name).slice(0, 120) : undefined;
@@ -344,6 +349,10 @@ const handler = {
             await reg.logEvent(s.agent, "remember", scope, "rejected", `looked like it contained a ${secret}`);
             return fail(`Rejected: this memory looks like it contains a ${secret}. Secrets are never stored.`, 422);
           }
+          const derivation = body.derivation ?? "observed";
+          if (derivation !== "observed" && derivation !== "inferred" && derivation !== "stated") {
+            return fail("derivation must be observed, inferred, or stated", 400);
+          }
           // Origin comes from the session, never from the agent's own claim.
           const entry = await scopeStub(scope).remember(scopeDef(scope)?.prefix ?? scope, {
             title: body.title,
@@ -351,7 +360,7 @@ const handler = {
             kind: body.kind,
             sources: (body.sources ?? []) as SourceRef[],
             parents: body.parents ?? [],
-            derivation: (body.derivation ?? "observed") as Derivation,
+            derivation: derivation as Derivation,
             origin: { agent: s.agent, session: s.id, supervisor: s.supervisor, step: Number(body.step ?? 0) },
           });
           if (entry.deduped) await reg.logEvent(s.agent, "remember", scope, "merged", `duplicate of ${entry.id}; added as corroboration (${entry.deduped.judge})`);
@@ -487,6 +496,8 @@ const handler = {
 
         case "source-changed": {
           { const denied = needAdmin(); if (denied) return denied; }
+          // Without both, nothing can be compared and the call would flag nothing yet answer 200.
+          if (typeof body.uri !== "string" || !body.uri || typeof body.hash !== "string" || !body.hash) return fail("source-changed needs a uri and the new hash", 400);
           const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch");
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
           await reg.logEvent("source-watch", "source_changed", body.scope, "ok", `${body.uri} -> ${body.hash}: flagged ${out.flagged.join(", ") || "nothing"}`);

@@ -209,6 +209,15 @@ await test("a reviewer resolves the conflict, and the decision is history", asyn
   assert.match(h.at(-1).note, /resolved by Jordan/);
 });
 
+await test("source-changed without a uri or hash is refused", async () => {
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts" })).status, 400, "no hash");
+  assert.equal((await post("/source-changed", { scope: "northwind", hash: "b77f00" })).status, 400, "no uri");
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts", hash: "" })).status, 400, "empty hash");
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: "", hash: "b77f00" })).status, 400, "empty uri");
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts", hash: 42 })).status, 400, "hash not a string");
+  assert.equal((await post("/source-changed", { scope: "northwind", uri: ["northwind/billing/round.ts"], hash: "b77f00" })).status, 400, "uri not a string");
+});
+
 await test("when a source changes, what it taught is flagged stale, transitively", async () => {
   const out = (await post("/source-changed", { scope: "northwind", uri: "northwind/billing/round.ts", hash: "b77f00" })).data;
   assert.ok(out.flagged.includes(e1.id) && out.flagged.includes(e2.id), "e1 cites it, e2 builds on e1");
@@ -226,6 +235,15 @@ await test("export produces an OKF-style bundle", async () => {
   assert.ok(b.files.some((x) => x.path === "log.md") && b.files.some((x) => x.path === "index.md"));
 });
 
+await test("export quotes kinds, so a newline can't add front matter keys", async () => {
+  const odd = (await remember(s2, "contoso", { title: "Odd kind", body: "Contoso ledger exports use semicolons.", kind: "learning\nstatus: reviewed", sources: [{ uri: "contoso/ledger.md", hash: "k1", kind: "file\ninjected: yes" }] })).data;
+  const f = (await get("/export/contoso")).data.files.find((x) => x.path === `entries/${odd.id}.md`);
+  assert.ok(f.content.includes('type: "learning\\nstatus: reviewed"'), "entry kind is quoted");
+  assert.ok(f.content.includes('kind: "file\\ninjected: yes"'), "source kind is quoted");
+  assert.doesNotMatch(f.content, /^status: reviewed$/m);
+  assert.doesNotMatch(f.content, /^injected:/m);
+});
+
 await test("agents use the same memory over MCP, with the same rules", async () => {
   const mcp = async (method, params, id = 1) => (await fetch(`${BASE}/mcp/${demo}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokens[s2.id]}` }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
   const init = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } });
@@ -240,8 +258,12 @@ await test("agents use the same memory over MCP, with the same rules", async () 
 });
 
 await test("a new wall pauses the live session on its next call", async () => {
+  const done = (await post("/sessions", { scope: "northwind", agent: "finished", supervisor: "Avery" })).data;
+  assert.equal((await api("POST", `/demo/${demo}/sessions/${done.id}/end`, {}, admin)).data.status, "ended");
   const w = (await post("/walls", { supervisor: "Avery", scope: "northwind", reason: "Avery joined Contoso work" })).data;
   assert.deepEqual(w.paused, [s1.id]);
+  const after = (await get("/activity")).data.sessions;
+  assert.equal(after.find((x) => x.id === done.id).status, "ended", "a wall leaves an ended session ended");
   const r = await post("/recall", { session: s1.id, query: "rounding" });
   assert.equal(r.status, 403);
   const again = await post("/sessions", { scope: "northwind", agent: "claude-code", supervisor: "Avery" });
@@ -555,7 +577,27 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     assert.equal((await as(forged, "GET", "/me")).status, 401);
     assert.equal((await as(`${name}=${body}.AAAA`, "GET", "/me")).status, 401);
   });
+
+  await test("malformed space requests don't count against the creation limit", async () => {
+    const someone = await signIn(`quota-${Math.floor(Math.random() * 1e9)}`);
+    // More bad requests than one person's daily allowance (TRUST_SPACES_PER_USER, 20 by default).
+    for (let i = 0; i < 21; i++) assert.equal((await as(someone, "POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
+    assert.equal((await as(someone, "POST", "/spaces", def)).status, 200, "a valid request still goes through");
+  });
 }
+
+// ---------- de-identify: client names with punctuation are matched literally ----------
+await test("promote strips client names like C++ Corp and Acme.io, literally", async () => {
+  const def = { name: "Punctuated", scopes: [{ id: "cpp", kind: "matter", client: "C++ Corp" }, { id: "acme", kind: "matter", client: "Acme.io" }, { id: "firm", kind: "precedent" }] };
+  const made = (await api("POST", "/spaces", def)).data;
+  const s = (await api("POST", `/spaces/${made.space}/sessions`, { scope: "cpp", agent: "intake", supervisor: "Avery" }, made.adminToken)).data;
+  const e = (await api("POST", `/spaces/${made.space}/remember`, { title: "C++ Corp's invoices", body: "C++ Corp pays late. Acme.io pays on time; AcmeXio is someone else.", sources: [{ uri: "cpp/ar.md", hash: "c1" }] }, s.token)).data;
+  const r = await api("POST", `/spaces/${made.space}/promote`, { scope: "cpp", entry: e.id }, made.adminToken);
+  assert.equal(r.status, 200, "a name with regex characters doesn't break promote");
+  assert.equal(r.data.title, "the client's invoices");
+  assert.ok(!r.data.proposed.includes("C++ Corp") && !r.data.proposed.includes("Acme.io"), "both names stripped");
+  assert.ok(r.data.proposed.includes("AcmeXio"), "the dot in Acme.io is not a wildcard");
+});
 
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
 {
@@ -781,6 +823,32 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
     const head2 = await ex("?format=json");
     assert.ok(head2.changes.some((c) => c.session === sess.id && c.ref === "PR-9"), "recorded changes are in the space part");
     assert.equal((await api("GET", `/spaces/${space}/export/nope?format=json`, undefined, spaceAdmin)).status, 404);
+  });
+
+  await test("agents cannot self-grant reviewed trust via derivation over HTTP or MCP", async () => {
+    for (const bad of ["promoted", "reviewed", "bogus"]) {
+      const httpRes = await api("POST", `/spaces/${space}/remember`, { title: "Forged trust", body: "Attempted escalation", derivation: bad }, sess.token);
+      assert.equal(httpRes.status, 400, `HTTP refuses derivation=${bad}`);
+
+      const mcpRes = await fetch(`${BASE}/mcp/${space}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${sess.token}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "memory_remember", arguments: { title: "Forged trust", body: "Attempted escalation", derivation: bad } },
+        }),
+      });
+      assert.equal(mcpRes.status, 200);
+      const mcpBody = await mcpRes.json();
+      assert.equal(mcpBody.result?.isError, true, `MCP refuses derivation=${bad}`);
+    }
+
+    const okRes = await api("POST", `/spaces/${space}/remember`, { title: "Inferred fact", body: "Derived from conversation.", derivation: "inferred" }, sess.token);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.trust, "unverified");
+    assert.equal(okRes.data.derivation, "inferred");
   });
 
   await test("deleting a space needs confirmation and removes everything", async () => {

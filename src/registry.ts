@@ -260,7 +260,7 @@ export class Registry extends DurableObject<RegistryEnv> {
     const sql = this.ctx.storage.sql;
     sql.exec(`INSERT INTO walls VALUES (?, ?, ?, ?)`, supervisor, scope, reason, Date.now());
     const paused = sql.exec(`SELECT id FROM sessions WHERE supervisor = ? AND scope = ? AND status = 'active'`, supervisor, scope).toArray().map((r: any) => r.id as string);
-    sql.exec(`UPDATE sessions SET status = 'paused' WHERE supervisor = ? AND scope = ?`, supervisor, scope);
+    sql.exec(`UPDATE sessions SET status = 'paused' WHERE supervisor = ? AND scope = ? AND status = 'active'`, supervisor, scope);
     this.log("admin", "add_wall", scope, "ok", `${supervisor}: ${reason}; paused ${paused.join(", ") || "no sessions"}`);
     return { paused };
   }
