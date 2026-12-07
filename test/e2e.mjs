@@ -886,6 +886,17 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal(okRes.data.derivation, "inferred");
   });
 
+  await test("admin routes reject unknown scope ids with 404", async () => {
+    assert.equal((await api("GET", `/spaces/${space}/relations/does-not-exist`, undefined, spaceAdmin)).status, 404, "relations/:scope");
+    assert.equal((await api("GET", `/spaces/${space}/conflicts/does-not-exist`, undefined, spaceAdmin)).status, 404, "conflicts/:scope");
+    assert.equal((await api("POST", `/spaces/${space}/conflicts/c-1`, { scope: "does-not-exist", decision: "keep_both" }, spaceAdmin)).status, 404, "POST conflicts");
+    assert.equal((await api("POST", `/spaces/${space}/rollback`, { scope: "does-not-exist", session: sess.id }, spaceAdmin)).status, 404, "rollback");
+    assert.equal((await api("POST", `/spaces/${space}/remove-source`, { scope: "does-not-exist", uri: "x" }, spaceAdmin)).status, 404, "remove-source");
+    assert.equal((await api("POST", `/spaces/${space}/source-changed`, { scope: "does-not-exist", uri: "x", hash: "h" }, spaceAdmin)).status, 404, "source-changed");
+    assert.equal((await api("POST", `/spaces/${space}/reverify`, { scope: "does-not-exist", entry: "e-1" }, spaceAdmin)).status, 404, "reverify");
+    assert.equal((await api("POST", `/spaces/${space}/promote`, { scope: "does-not-exist", entry: "e-1" }, spaceAdmin)).status, 404, "promote");
+  });
+
   await test("deleting a space needs confirmation and removes everything", async () => {
     assert.equal((await api("DELETE", `/spaces/${space}`, undefined, spaceAdmin)).status, 400, "no confirm");
     assert.equal((await api("DELETE", `/spaces/${space}?confirm=${space}`, undefined, sess.token)).status, 403, "agents can't");
