@@ -438,20 +438,76 @@ export class Scope extends DurableObject<ScopeEnv> {
     for (const id of [...this.unsigned]) await this.resign(id);
   }
 
+  /**
+   * Check an entry's signature. `code` says why it isn't valid, for code that acts on it:
+   * no_key (this server has no TRUST_SIGNING_KEY), unsigned, legacy (signed before key ids),
+   * unknown_key (signed with a key this server doesn't hold: lost, or rotated out), or
+   * tampered (the key is held but the memory changed after it was signed).
+   */
+  private async check(e: Entry) {
+    const signature = e.signature ?? null;
+    if (!this.env.TRUST_SIGNING_KEY) return { valid: false, code: "no_key", reason: NO_KEY, signature };
+    const [kid, sig] = (e.signature ?? "").split(":");
+    if (!sig) {
+      return e.signature
+        ? { valid: false, code: "legacy", reason: "signed before signatures carried a key id; it is re-signed on its next change", signature }
+        : { valid: false, code: "unsigned", reason: "not signed", signature };
+    }
+    const current = this.env.TRUST_SIGNING_KEY;
+    for (const key of [current, this.env.TRUST_SIGNING_KEY_PREVIOUS].filter((k): k is string => !!k)) {
+      if ((await keyId(key)) !== kid) continue;
+      if ((await this.hmac(key, e)) === sig) return { valid: true, code: key === current ? "current" : "previous", kid, signature };
+      return { valid: false, code: "tampered", kid, signature, reason: "the memory changed after it was signed" };
+    }
+    return {
+      valid: false, code: "unknown_key", kid, signature,
+      reason: `signed with a key this server doesn't hold (${kid}): it was lost or rotated out. An operator can re-sign the space to recover.`,
+    };
+  }
+
   async verify(id: string) {
     this.init();
     const e = this.get(id);
-    if (!e) return { id, valid: false, reason: "unknown entry" };
-    if (!this.env.TRUST_SIGNING_KEY) return { id, valid: false, reason: NO_KEY, signature: e.signature ?? null };
-    const [kid, sig] = (e.signature ?? "").split(":");
-    if (!sig) return { id, valid: false, reason: e.signature ? "signed before signatures carried a key id; it is re-signed on its next change" : "not signed", signature: e.signature ?? null };
-    const keys = [this.env.TRUST_SIGNING_KEY, this.env.TRUST_SIGNING_KEY_PREVIOUS].filter((k): k is string => !!k);
-    for (const key of keys) {
-      if ((await keyId(key)) !== kid) continue;
-      const valid = (await this.hmac(key, e)) === sig;
-      return { id, valid, kid, signature: e.signature, ...(valid ? {} : { reason: "the memory changed after it was signed" }) };
+    if (!e) return { id, valid: false, code: "unknown_entry", reason: "unknown entry" };
+    const { code, ...r } = await this.check(e);
+    // A valid signature's code only says which held key made it; keep the answer as it was.
+    return { id, ...r, ...(r.valid ? {} : { code }) };
+  }
+
+  /**
+   * Re-sign this scope's memories under the current key, after a rotation or a lost key (operator only).
+   * - Signed with the previous key: re-signed, so TRUST_SIGNING_KEY_PREVIOUS can then be removed.
+   * - Signed with an unknown key, before key ids, or not at all: re-signed only with `acceptUnverified`,
+   *   because nothing can show they weren't changed meanwhile. Each one's history records who vouched
+   *   for it and why.
+   * - Tampered (changed after a held key signed it): never re-signed, only listed for review.
+   */
+  async resignAll(actor: string, acceptUnverified: boolean) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    if (!this.env.TRUST_SIGNING_KEY) throw new Error(NO_KEY);
+    const ids = (sql.exec(`SELECT id FROM entries ORDER BY rowid`).toArray() as any[]).map((r) => r.id as string);
+    const out = { resigned: [] as string[], vouched: [] as string[], skipped: [] as { id: string; code: string }[], tampered: [] as string[], current: 0 };
+    for (const id of ids) {
+      const e = this.get(id);
+      if (!e) continue;
+      const { code } = await this.check(e);
+      if (code === "current") { out.current++; continue; }
+      if (code === "tampered") { out.tampered.push(id); continue; }
+      if (code === "previous") { await this.resign(id); out.resigned.push(id); continue; }
+      if (!acceptUnverified) { out.skipped.push({ id, code }); continue; }
+      // Vouching for a memory nothing can verify is a new attestation: record it as a version.
+      const row = sql.exec(`SELECT version, status, body FROM entries WHERE id = ?`, id).toArray()[0] as any;
+      const v = Number(row.version) + 1;
+      const now = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(`UPDATE entries SET version = ?, updated_at = ? WHERE id = ?`, v, now, id);
+        sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, row.status, row.body, actor, `re-signed under the current key by ${actor}: its signature could not be checked (${code})`, now);
+      });
+      await this.resign(id);
+      out.vouched.push(id);
     }
-    return { id, valid: false, kid, signature: e.signature, reason: `signed with a key this server doesn't hold (${kid})` };
+    return out;
   }
 
   // ---------- conflicts ----------
