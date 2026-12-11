@@ -7,11 +7,12 @@ import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
 import { keks, type KeyEnv } from "./keys";
+import { observed, type ObserveEnv } from "./observe";
 import { limitParam, newestPage, PAGE_MAX } from "./page";
 
 export { Registry, Scope };
 
-interface Env extends AuthEnv, KeyEnv {
+interface Env extends AuthEnv, KeyEnv, ObserveEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
   ASSETS: Fetcher;
@@ -166,13 +167,13 @@ const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Beare
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
-  fetch: (req: Request, env: Env) => route(req, env, PUBLIC),
+  fetch: (req: Request, env: Env) => observed(req, env, "public", () => route(req, env, PUBLIC)),
 };
 
 /** The operator's own Workers, over a service binding to this entrypoint: see Via above. */
 export class Operator extends WorkerEntrypoint<Env> {
   fetch(req: Request) {
-    return route(req, this.env, OPERATOR);
+    return observed(req, this.env, "operator", () => route(req, this.env, OPERATOR));
   }
 }
 

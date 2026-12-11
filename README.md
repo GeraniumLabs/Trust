@@ -31,6 +31,7 @@ npm run deploy       # your own workers.dev URL, shareable as-is
 | Worker (`src/index.ts`) | API and MCP router. Static files come from `public/`: the landing page at `/`, a four-step walk-through at `/try/`, the full interactive demo at `/demo/` |
 | Registry DO (`src/registry.ts`) | One per demo: scopes, sessions, walls, merged changes, audit trail. Authorizes every read and write |
 | Scope DO (`src/scope.ts`) | One per scope: SQLite tables for entries, append-only versions, sources, derivation links, recall receipts, promotion reviews, judge relations, corroborations |
+| Observability (`src/observe.ts`) | One JSON log line per `/api` and `/mcp` request (`type: "trust.request"`: space, route shape, action, status, ms, level, request id; never a body, token or cookie), and an optional Analytics Engine data point per request (bind a dataset as `TRUST_METRICS`; index = space, doubles = ms and status) for error and latency charts per space. Responses carry `X-Request-Id`; a caller's own plain id is kept. `TRUST_REQUEST_LOGS=0` turns the log lines off |
 | Judge (`src/judge.ts`) | Decides how a new memory relates to existing ones. Speaks the System One API, so Clef, Clef-Flash, Kev and Jev are interchangeable |
 
 Origin is attached by the server from the session. Agents can add sources but can't claim an origin. An entry with no sources is stored as `unverified`, the lowest trust tier.

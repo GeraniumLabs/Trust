@@ -522,6 +522,17 @@ await test("activity, graph, relations, conflicts, reviews and the export bundle
   assert.deepEqual(files, bundle.files.filter((f) => f.path.startsWith("entries/")).map((f) => f.path), "bundle pages cover every memory once");
 });
 
+// ---------- observability: every API request has an id that matches its log line ----------
+await test("API and MCP responses carry X-Request-Id, keeping a caller's own", async () => {
+  const r = await fetch(`${BASE}/api/demo/${demo}/stats`, { headers: { authorization: `Bearer ${admin}` } });
+  assert.match(r.headers.get("x-request-id") ?? "", /^[0-9a-f-]{36}$/);
+  const mine = await fetch(`${BASE}/api/demo/${demo}/stats`, { headers: { authorization: `Bearer ${admin}`, "x-request-id": "trusthq-req-1" } });
+  assert.equal(mine.headers.get("x-request-id"), "trusthq-req-1");
+  const m = await fetch(`${BASE}/mcp/${demo}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.ok(m.headers.get("x-request-id"));
+  assert.equal((await fetch(`${BASE}/`)).headers.get("x-request-id"), null, "static pages aren't logged");
+});
+
 // ---------- stats: stored memory count by scope, per space ----------
 {
   const mk = async () => {
