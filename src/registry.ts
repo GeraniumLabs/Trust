@@ -3,6 +3,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
+import { migrate, REGISTRY_MIGRATIONS } from "./schema";
 import { importWrappedKey, keks, newWrappedKey, unwrap, wrap, type KeyEnv, type WrappedKey } from "./keys";
 
 export interface RegistryEnv extends KeyEnv {
@@ -51,23 +52,7 @@ export class Registry extends DurableObject<RegistryEnv> {
 
   private init() {
     if (this.ready) return;
-    const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, label TEXT, client TEXT, kind TEXT, prefix TEXT)`);
-    try {
-      sql.exec(`ALTER TABLE scopes ADD COLUMN prefix TEXT`); // spaces created before prefixes were stored
-    } catch {}
-    sql.exec(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, scope TEXT, agent TEXT, supervisor TEXT, status TEXT, started_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS walls (supervisor TEXT, scope TEXT, reason TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, session TEXT, ref TEXT, title TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT, session TEXT, created_at INTEGER, expires_at INTEGER, revoked_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS audit (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, scope TEXT, outcome TEXT, detail TEXT)`);
-    // The space's signing keys, each wrapped under the master key (see keys.ts). Never returned unwrapped.
-    sql.exec(`CREATE TABLE IF NOT EXISTS signing_keys (kid TEXT PRIMARY KEY, alg TEXT, state TEXT, wrapped TEXT, kek_id TEXT, created_at INTEGER, changed_at INTEGER, by TEXT)`);
-    // Metering: counts per period ("2026-12" for a calendar month in UTC, "min:<epoch minute>" for
-    // the current minute) and kind (requests, writes, recalls). Quotas: limits the operator set.
-    sql.exec(`CREATE TABLE IF NOT EXISTS usage (period TEXT, kind TEXT, n INTEGER, PRIMARY KEY (period, kind))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS quotas (k TEXT PRIMARY KEY, v INTEGER)`);
+    migrate(this.ctx.storage, REGISTRY_MIGRATIONS);
     this.ready = true;
   }
 
@@ -322,16 +307,11 @@ export class Registry extends DurableObject<RegistryEnv> {
   }
 
   // ---------- retention (opt-in per space) ----------
-  // The policy lives in its own table, created on first use. Days may be fractional. A missing
-  // key keeps that kind forever; with no policy at all nothing is pruned.
-
-  private retentionTable() {
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS retention (k TEXT PRIMARY KEY, days REAL)`);
-  }
+  // The policy is the retention table (schema migration 4). Days may be fractional. A missing key
+  // keeps that kind forever; with no policy at all nothing is pruned.
 
   async retention(): Promise<{ policy: Partial<Record<RetentionKey, number>>; pruned_at: number | null }> {
     this.init();
-    this.retentionTable();
     const sql = this.ctx.storage.sql;
     const policy: Partial<Record<RetentionKey, number>> = {};
     for (const r of sql.exec(`SELECT k, days FROM retention`).toArray() as any[]) policy[r.k as RetentionKey] = Number(r.days);
@@ -342,7 +322,6 @@ export class Registry extends DurableObject<RegistryEnv> {
   /** Set some of the retention policy: days above 0, or 0 / null to keep that kind forever. Keys left out stay. */
   async setRetention(patch: Record<string, unknown>, actor: string) {
     this.init();
-    this.retentionTable();
     const sql = this.ctx.storage.sql;
     for (const k of Object.keys(patch)) if (!(RETENTION_KEYS as readonly string[]).includes(k)) throw new Error(`Unknown retention setting ${k}: use ${RETENTION_KEYS.join(", ")}`);
     for (const [k, v] of Object.entries(patch)) if (v !== null && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error(`${k} must be a number of days, 0 or null to keep forever`);
