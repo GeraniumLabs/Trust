@@ -81,6 +81,14 @@ export const REGISTRY_MIGRATIONS: Migration[] = [
       sql.exec(`CREATE TABLE IF NOT EXISTS quotas (k TEXT PRIMARY KEY, v INTEGER)`);
     },
   },
+  {
+    version: 4,
+    name: "retention policy (task #32)",
+    up(sql) {
+      // Days to keep each kind, per space; no rows means nothing is pruned.
+      sql.exec(`CREATE TABLE IF NOT EXISTS retention (k TEXT PRIMARY KEY, days REAL)`);
+    },
+  },
 ];
 
 export const SCOPE_MIGRATIONS: Migration[] = [

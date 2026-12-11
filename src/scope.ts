@@ -122,7 +122,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     if (!refs.length) return 0;
     const sql = this.ctx.storage.sql;
     let n = 0;
-    for (const ref of refs) n += sql.exec(`DELETE FROM reviews WHERE from_ref = ? AND status != 'approved'`, ref).rowsWritten;
+    for (const ref of refs) n += sql.exec(`DELETE FROM reviews WHERE from_ref = ? AND status != 'approved'`, ref).toArray().length;
     return n;
   }
 
@@ -826,6 +826,37 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   async getEntry(id: string) {
     return this.get(id);
+  }
+
+  /**
+   * Retention, opt-in per space (the operator sets a policy; with none, nothing is ever pruned).
+   * Deletes, older than the given number of days: recall receipts, judgment records, and the
+   * in-between versions of a memory. A memory's first version (who wrote it, from what) and its
+   * current version are custody records and always stay, as do the memories themselves, their
+   * sources, parents, conflicts and tombstones. At most `batch` rows per kind per call, so a large
+   * backlog is pruned over several calls; `more` says whether one may remain.
+   */
+  async prune(policy: { receipts_days?: number; relations_days?: number; versions_days?: number }, batch = 5000) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const cutoff = (days?: number) => (days && days > 0 ? now - days * 86_400_000 : null);
+    const out = { receipts: 0, relations: 0, versions: 0, more: false };
+    this.ctx.storage.transactionSync(() => {
+      const r = cutoff(policy.receipts_days);
+      if (r !== null) out.receipts = sql.exec(`DELETE FROM receipts WHERE n IN (SELECT n FROM receipts WHERE at < ? LIMIT ?) RETURNING 1`, r, batch).toArray().length;
+      const j = cutoff(policy.relations_days);
+      if (j !== null) out.relations = sql.exec(`DELETE FROM relations WHERE n IN (SELECT n FROM relations WHERE at < ? LIMIT ?) RETURNING 1`, j, batch).toArray().length;
+      const v = cutoff(policy.versions_days);
+      if (v !== null) {
+        out.versions = sql.exec(
+          `DELETE FROM entry_versions WHERE rowid IN (SELECT v.rowid FROM entry_versions v JOIN entries e ON e.id = v.id WHERE v.at < ? AND v.version > 1 AND v.version < e.version LIMIT ?) RETURNING 1`,
+          v, batch,
+        ).toArray().length;
+      }
+    });
+    out.more = out.receipts >= batch || out.relations >= batch || out.versions >= batch;
+    return out;
   }
 
   /** Stored memories in this scope, whatever their status: one COUNT(*), nothing read into memory. */

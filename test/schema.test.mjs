@@ -45,7 +45,7 @@ const columns = (st, t) => st.db.prepare(`SELECT name FROM pragma_table_info(?)`
 await test("a new Registry and a new Scope get every table and the latest version", async () => {
   const reg = storage();
   assert.equal(S.migrate(reg, S.REGISTRY_MIGRATIONS), S.REGISTRY_MIGRATIONS.length);
-  for (const t of ["meta", "scopes", "sessions", "walls", "changes", "tokens", "audit", "signing_keys", "usage", "quotas"]) assert.ok(tables(reg).includes(t), t);
+  for (const t of ["meta", "scopes", "sessions", "walls", "changes", "tokens", "audit", "signing_keys", "usage", "quotas", "retention"]) assert.ok(tables(reg).includes(t), t);
   assert.ok(columns(reg, "scopes").includes("prefix"));
   const scope = storage();
   assert.equal(S.migrate(scope, S.SCOPE_MIGRATIONS), S.SCOPE_MIGRATIONS.length);

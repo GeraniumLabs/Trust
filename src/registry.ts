@@ -37,6 +37,9 @@ export interface ScopeDef {
 
 export type Caller = { kind: "admin" } | { kind: "agent"; session: SessionInfo };
 
+/** Retention settings an operator can give a space, in days. None are set by default. */
+export const RETENTION_KEYS = ["audit_days", "receipts_days", "relations_days", "versions_days"] as const;
+export type RetentionKey = (typeof RETENTION_KEYS)[number];
 /** Per-space limits the operator can set. Unset means no limit. */
 export const QUOTA_KEYS = ["requests_per_minute", "requests_per_month", "writes_per_month", "recalls_per_month"] as const;
 export type QuotaKey = (typeof QUOTA_KEYS)[number];
@@ -301,6 +304,61 @@ export class Registry extends DurableObject<RegistryEnv> {
     if (limit > 0 && rows.length >= limit) return { ok: false, count: rows.length, retryAfter: Math.ceil((rows[0].at + windowMs - now) / 1000) };
     sql.exec(`INSERT INTO hits VALUES (?)`, now);
     return { ok: true, count: rows.length + 1, retryAfter: 0 };
+  }
+
+  // ---------- retention (opt-in per space) ----------
+  // The policy is the retention table (schema migration 4). Days may be fractional. A missing key
+  // keeps that kind forever; with no policy at all nothing is pruned.
+
+  async retention(): Promise<{ policy: Partial<Record<RetentionKey, number>>; pruned_at: number | null }> {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const policy: Partial<Record<RetentionKey, number>> = {};
+    for (const r of sql.exec(`SELECT k, days FROM retention`).toArray() as any[]) policy[r.k as RetentionKey] = Number(r.days);
+    const at = (sql.exec(`SELECT v FROM meta WHERE k = 'pruned_at'`).toArray()[0] as any)?.v;
+    return { policy, pruned_at: at ? Number(at) : null };
+  }
+
+  /** Set some of the retention policy: days above 0, or 0 / null to keep that kind forever. Keys left out stay. */
+  async setRetention(patch: Record<string, unknown>, actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    for (const k of Object.keys(patch)) if (!(RETENTION_KEYS as readonly string[]).includes(k)) throw new Error(`Unknown retention setting ${k}: use ${RETENTION_KEYS.join(", ")}`);
+    for (const [k, v] of Object.entries(patch)) if (v !== null && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error(`${k} must be a number of days, 0 or null to keep forever`);
+    this.ctx.storage.transactionSync(() => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (!v) sql.exec(`DELETE FROM retention WHERE k = ?`, k);
+        else sql.exec(`INSERT INTO retention VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET days = excluded.days`, k, v);
+      }
+    });
+    this.log(actor, "set_retention", "", "ok", JSON.stringify(patch));
+    return this.retention();
+  }
+
+  /**
+   * Whether this space is due a prune: it has a policy and wasn't pruned in the last day. Claims
+   * the run (records the time) when it is, so concurrent requests don't prune twice.
+   */
+  async claimPrune(force = false) {
+    const { policy, pruned_at } = await this.retention();
+    if (!Object.keys(policy).length) return null;
+    if (!force && pruned_at && Date.now() - pruned_at < 86_400_000) return null;
+    this.ctx.storage.sql.exec(`INSERT INTO meta VALUES ('pruned_at', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, String(Date.now()));
+    return policy;
+  }
+
+  /** The Registry's own share of a prune: audit rows older than audit_days. */
+  async pruneAudit(days: number | undefined, batch = 5000) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    let n = 0;
+    if (days && days > 0) n = sql.exec(`DELETE FROM audit WHERE n IN (SELECT n FROM audit WHERE at < ? LIMIT ?) RETURNING 1`, Date.now() - days * 86_400_000, batch).toArray().length;
+    return n;
+  }
+
+  async logPrune(actor: string, detail: string) {
+    this.init();
+    this.log(actor, "prune", "", "ok", detail);
   }
 
   // ---------- quotas and metering ----------

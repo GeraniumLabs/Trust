@@ -701,6 +701,71 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   assert.ok(r.data.proposed.includes("AcmeXio"), "the dot in Acme.io is not a wildcard");
 });
 
+// ---------- retention: off unless the operator sets a policy for the space ----------
+{
+  const made = (await op("POST", "/spaces", { name: "Retention", scopes: [{ id: "proj", kind: "project" }] })).data;
+  const space = made.space;
+  const adm = made.adminToken;
+  const s = (await api("POST", `/spaces/${space}/sessions`, { scope: "proj", agent: "keeper", supervisor: "Rae" }, adm)).data;
+  const memo = { title: "Backups run nightly", body: "Backups run every night at 2am UTC.", sources: [{ uri: "ops/backups.md", hash: "b1" }] };
+  const a = (await api("POST", `/spaces/${space}/remember`, memo, s.token)).data;
+  await api("POST", `/spaces/${space}/remember`, memo, s.token); // the same again: a judgment record
+  await api("POST", `/spaces/${space}/source-changed`, { scope: "proj", uri: "ops/backups.md", hash: "b2" }, adm); // v2: stale
+  await api("POST", `/spaces/${space}/reverify`, { scope: "proj", entry: a.id, sources: [{ uri: "ops/backups.md", hash: "b2" }] }, adm); // v3: active
+  await api("POST", `/spaces/${space}/recall`, { query: "backups nightly" }, s.token);
+  const hist = async () => (await api("GET", `/spaces/${space}/history/proj/${a.id}`, undefined, adm)).data;
+  const graph = async () => (await api("GET", `/spaces/${space}/graph`, undefined, adm)).data;
+
+  await test("retention: with no policy nothing is pruned", async () => {
+    const r = (await api("GET", `/spaces/${space}/retention`, undefined, adm)).data;
+    assert.deepEqual(r, { policy: {}, pruned_at: null });
+    const before = await hist();
+    assert.ok(before.length >= 3, "three versions to start with");
+    const out = (await op("POST", `/spaces/${space}/prune`, {})).data;
+    assert.equal(out.pruned, null);
+    assert.deepEqual(await hist(), before);
+    assert.ok((await graph()).graphs.proj.receipts.length >= 1);
+  });
+
+  await test("retention: only the operator sets a policy, and bad settings are refused", async () => {
+    const pub = await fetch(`${BASE}/api/spaces/${space}/retention`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${adm}` }, body: JSON.stringify({ audit_days: 1 }) });
+    assert.equal(pub.status, 404, "not the space's admin");
+    assert.equal((await fetch(`${BASE}/api/spaces/${space}/prune`, { method: "POST", headers: { authorization: `Bearer ${adm}` } })).status, 404);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { forever_days: 3 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { audit_days: -1 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { audit_days: "30" })).status, 400);
+    assert.equal((await api("GET", `/spaces/${space}/retention`, undefined, s.token)).status, 403, "agents can't read it");
+  });
+
+  await test("retention: a policy prunes old receipts, judgments, in-between versions and audit, never custody", async () => {
+    const tiny = 1e-9; // days: anything older than a fraction of a millisecond
+    const set = (await op("POST", `/spaces/${space}/retention`, { receipts_days: tiny, relations_days: tiny, versions_days: tiny, audit_days: tiny, actor: "plan" })).data;
+    assert.deepEqual(Object.keys(set.policy).sort(), ["audit_days", "receipts_days", "relations_days", "versions_days"]);
+    assert.equal(set.pruned_at, null);
+    await new Promise((r) => setTimeout(r, 20));
+    // A write to a space with a policy that hasn't been pruned today runs the prune.
+    const b = (await api("POST", `/spaces/${space}/remember`, { title: "Restores tested monthly", body: "A restore is tested on the first Monday of each month.", sources: [{ uri: "ops/restore.md", hash: "r1" }] }, s.token)).data;
+    assert.ok(b.id);
+    const after = (await api("GET", `/spaces/${space}/retention`, undefined, adm)).data;
+    assert.ok(after.pruned_at > 0, "the write ran it");
+    const h = await hist();
+    assert.deepEqual(h.map((v) => v.version), [1, h.at(-1).version], "the first and current versions stay");
+    assert.ok(h.at(-1).version >= 3);
+    const g = await graph();
+    assert.equal(g.graphs.proj.receipts.length, 0, "old receipts are gone");
+    assert.equal(g.graphs.proj.relations.length, 0, "old judgments are gone");
+    assert.deepEqual(g.graphs.proj.entries.map((e) => e.id).sort(), [a.id, b.id].sort(), "memories stay");
+    assert.ok(g.graphs.proj.entries.every((e) => e.sources.length), "with their sources");
+    assert.ok(g.audit.every((x) => x.action === "prune" || x.at > after.pruned_at - 1), "old audit rows are gone");
+    assert.ok(g.audit.some((x) => x.action === "prune" && x.actor === "retention"), "the prune is on the audit");
+    assert.equal((await api("GET", `/spaces/${space}/verify/proj/${a.id}`, undefined, adm)).data.valid, true, "signatures still hold");
+    const forced = (await op("POST", `/spaces/${space}/prune`, { actor: "ops" })).data;
+    assert.ok(forced.pruned.scopes.proj, "the operator can run it now");
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { receipts_days: null, relations_days: 0, versions_days: null, audit_days: null })).data.policy && true, true);
+    assert.deepEqual((await api("GET", `/spaces/${space}/retention`, undefined, adm)).data.policy, {}, "null or 0 keeps forever again");
+  });
+}
+
 // ---------- quotas: the operator sets per-space limits, core meters and enforces them ----------
 {
   const made = (await op("POST", "/spaces", { name: "Quotas", scopes: [{ id: "proj", kind: "project" }] })).data;
