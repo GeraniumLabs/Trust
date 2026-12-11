@@ -5,6 +5,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
 import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
+import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TTL_MS = 60 * 60 * 1000;
@@ -402,9 +403,10 @@ export class Scope extends DurableObject<ScopeEnv> {
     return this.judge.judge(newer, older);
   }
 
-  async relations() {
+  /** Judge decisions, oldest first, one page at a time: `after` is the last `n` already seen. */
+  async relations(after = 0, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM relations ORDER BY n`).toArray();
+    return pageOf(this.ctx.storage.sql.exec(`SELECT * FROM relations WHERE n > ? ORDER BY n LIMIT ?`, after, limit + 1).toArray() as any[], limit, (r) => String(r.n));
   }
 
   // ---------- attestation ----------
@@ -594,9 +596,27 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { conflict: cid, decision, kept: keep, retracted: drop };
   }
 
-  async conflicts() {
+  /** Conflicts, oldest first, one page at a time: `after` is the previous page's `next`. */
+  async conflicts(after: string | null = null, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM conflicts ORDER BY at`).toArray();
+    return this.byTime("conflicts", after, limit);
+  }
+
+  // One page of a table keyed by (at, id), oldest first. The cursor is "<at>:<id>" of the last row.
+  private byTime(table: "conflicts" | "reviews", after: string | null, limit: number) {
+    const [at, id] = splitCursor(after);
+    const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} WHERE at > ? OR (at = ? AND id > ?) ORDER BY at, id LIMIT ?`, at, at, id, limit + 1).toArray() as any[];
+    return pageOf(rows, limit, (r) => `${r.at}:${r.id}`);
+  }
+
+  // Rows of a table newest first with at < before: the newest `limit`, plus every further row with
+  // the same time as the last of them, so a page boundary never splits rows written in the same
+  // millisecond (a rollback stamps all its versions with one time).
+  private newest(table: string, where: string, before: number, limit: number) {
+    const w = where ? `${where} AND` : "";
+    return this.ctx.storage.sql
+      .exec(`SELECT * FROM ${table} WHERE ${w} at < ?1 AND at >= IFNULL((SELECT at FROM ${table} WHERE ${w} at < ?1 ORDER BY at DESC LIMIT 1 OFFSET ?2), 0) ORDER BY at DESC`, before, limit - 1)
+      .toArray() as any[];
   }
 
   // ---------- staleness ----------
@@ -634,12 +654,15 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // ---------- export ----------
   // OKF-style bundle: one Markdown file per entry with YAML front matter, plus log.md.
-  async exportBundle(scopeLabel: string) {
+  // One page of memories at a time: `after` is the previous page's `next`. log.md holds the
+  // versions of this page's memories, and index.md lists them.
+  async exportBundle(scopeLabel: string, after: string | null = null, limit = PAGE_MAX) {
     this.init();
     const sql = this.ctx.storage.sql;
     const y = (v: unknown) => JSON.stringify(v ?? null);
     const files: { path: string; content: string }[] = [];
-    for (const r of sql.exec(`SELECT id FROM entries ORDER BY created_at`).toArray() as any[]) {
+    const { items: page, next } = this.entryPage(after, limit);
+    for (const r of page) {
       const e = this.get(r.id)!;
       const sig = (e.signature ?? "").split(":");
       const fm = [
@@ -673,12 +696,21 @@ export class Scope extends DurableObject<ScopeEnv> {
       ].join("\n");
       files.push({ path: `entries/${e.id}.md`, content: fm });
     }
-    const log = (sql.exec(`SELECT * FROM entry_versions ORDER BY at, id, version`).toArray() as any[])
+    const log = (sql.exec(`SELECT * FROM entry_versions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY at, id, version`, JSON.stringify(page.map((r) => r.id))).toArray() as any[])
       .map((v) => `- ${new Date(v.at).toISOString()} ${v.id} v${v.version} ${v.status}: ${v.note} (${v.actor})`)
       .join("\n");
     files.push({ path: "log.md", content: `# ${scopeLabel} memory log\n\n${log}\n` });
     files.push({ path: "index.md", content: `---\ntype: index\ntitle: ${y(scopeLabel)}\n---\n\n${files.filter((f) => f.path.startsWith("entries/")).map((f) => `- [${f.path}](${f.path})`).join("\n")}\n` });
-    return { format: "okf-style bundle (OKF v0.2 fields where they map)", files };
+    return { format: "okf-style bundle (OKF v0.2 fields where they map)", files, next };
+  }
+
+  // A page of memory ids, oldest first, keyed by (created_at, id): the cursor is "<created_at>:<id>".
+  private entryPage(after: string | null, limit: number) {
+    const [at, id] = splitCursor(after);
+    const rows = this.ctx.storage.sql
+      .exec(`SELECT id, created_at FROM entries WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at, id LIMIT ?`, at, at, id, limit + 1)
+      .toArray() as any[];
+    return pageOf(rows, limit, (r) => `${r.created_at}:${r.id}`);
   }
 
   /**
@@ -689,20 +721,13 @@ export class Scope extends DurableObject<ScopeEnv> {
   async exportPage(after: string | null, limit: number) {
     this.init();
     const sql = this.ctx.storage.sql;
-    const cut = after ? after.indexOf(":") : -1;
-    const at = cut > 0 ? Number(after!.slice(0, cut)) : -1;
-    const from = cut > 0 ? after!.slice(cut + 1) : "";
-    const ids = sql
-      .exec(`SELECT id, created_at FROM entries WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at, id LIMIT ?`, at, at, from, limit + 1)
-      .toArray() as any[];
-    const page = ids.slice(0, limit);
+    const { items: page, next } = this.entryPage(after, limit);
     const entries = page.map((r) => ({
       ...this.get(r.id)!,
       versions: sql.exec(`SELECT version, status, body, actor, note, at FROM entry_versions WHERE id = ? ORDER BY version`, r.id).toArray(),
       recalls: sql.exec(`SELECT session, step, rank, version, at FROM receipts WHERE entry = ? ORDER BY n`, r.id).toArray(),
     }));
-    const last = page[page.length - 1];
-    return { entries, next: ids.length > limit && last ? `${last.created_at}:${last.id}` : null };
+    return { entries, next };
   }
 
   private setStatus(ids: string[], status: Status, actor: string, note: string) {
@@ -897,44 +922,74 @@ export class Scope extends DurableObject<ScopeEnv> {
     return erased ? [{ id, version: null, status: "erased", body: null, actor: erased.actor, note: `erased (${erased.count} ${erased.count === 1 ? "memory" : "memories"} in this scope)`, at: erased.at }] : rows;
   }
 
-  /** What happened to this scope's memories, as events, newest first. */
-  async activity(limit: number) {
+  /**
+   * What happened to this scope's memories, as events, newest first: those before `before` (a
+   * time), at most `limit` of them plus any more from the same millisecond as the last one.
+   */
+  async activity(limit: number, before = Number.MAX_SAFE_INTEGER) {
     this.init();
-    const sql = this.ctx.storage.sql;
-    const rows = (q: string, ...a: any[]) => sql.exec(q, ...a).toArray() as any[];
-    const title = new Map(rows(`SELECT id, title, origin_agent, origin_session FROM entries`).map((r) => [r.id, r]));
+    const rows = (table: string, where = "") => this.newest(table, where, before, limit);
+    const raw = {
+      versions: rows("entry_versions"),
+      receipts: rows("receipts"),
+      relations: rows("relations", "action IS NOT NULL"),
+      corroborations: rows("corroborations"),
+      unsure: rows("unsure"),
+      tombstones: rows("tombstones"),
+      conflicts: rows("conflicts"),
+    };
+    // Titles only for the memories these events name, not every memory in the scope.
+    const ids = new Set<string>();
+    for (const v of raw.versions) ids.add(v.id);
+    for (const r of [...raw.receipts, ...raw.corroborations]) ids.add(r.entry);
+    for (const r of raw.relations) ids.add(r.a), ids.add(r.b);
+    for (const u of raw.unsure) ids.add(u.entry), ids.add(u.other);
+    for (const c of raw.conflicts) ids.add(c.a), ids.add(c.b);
+    const title = new Map(
+      (this.ctx.storage.sql.exec(`SELECT id, title, origin_agent, origin_session FROM entries WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify([...ids])).toArray() as any[]).map((r) => [r.id, r]),
+    );
     const t = (id: string) => title.get(id)?.title ?? id;
     const out: any[] = [];
-    for (const v of rows(`SELECT * FROM entry_versions ORDER BY at DESC LIMIT ?`, limit)) {
+    for (const v of raw.versions) {
       const e = title.get(v.id);
       if (v.version === 1) out.push({ at: v.at, kind: "write", entry: v.id, title: t(v.id), actor: e?.origin_agent ?? v.actor, session: e?.origin_session, detail: v.note });
       else out.push({ at: v.at, kind: "status", entry: v.id, title: t(v.id), status: v.status, actor: v.actor, detail: v.note });
     }
-    for (const r of rows(`SELECT * FROM receipts ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: r.at, kind: "recall", entry: r.entry, title: t(r.entry), session: r.session, rank: r.rank });
-    for (const r of rows(`SELECT * FROM relations WHERE action IS NOT NULL ORDER BY n DESC LIMIT ?`, limit)) {
+    for (const r of raw.receipts) out.push({ at: r.at, kind: "recall", entry: r.entry, title: t(r.entry), session: r.session, rank: r.rank });
+    for (const r of raw.relations) {
       out.push({ at: r.at, kind: "judged", entry: r.a, other: r.b, title: t(r.a), otherTitle: t(r.b), relation: r.relation, confidence: r.confidence, judge: r.judge, action: r.action });
     }
-    for (const c of rows(`SELECT * FROM corroborations ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence });
-    for (const u of rows(`SELECT * FROM unsure ORDER BY at DESC LIMIT ?`, limit)) {
+    for (const c of raw.corroborations) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence });
+    for (const u of raw.unsure) {
       out.push({ at: u.at, kind: "unsure", entry: u.entry, other: u.other, title: t(u.entry), otherTitle: t(u.other), relation: u.first_rel, confidence: u.first_conf, judge: u.first_judge, second: u.second_rel ? { relation: u.second_rel, confidence: u.second_conf, judge: u.second_judge } : null, status: u.status, decision: u.decision });
     }
-    for (const t of rows(`SELECT * FROM tombstones ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: t.at, kind: "erased", actor: t.actor, count: t.count, detail: `${t.count} ${t.count === 1 ? "memory" : "memories"} erased` });
-    for (const c of rows(`SELECT * FROM conflicts ORDER BY at DESC LIMIT ?`, limit)) out.push({ at: c.at, kind: "conflict", entry: c.a, other: c.b, title: t(c.a), otherTitle: t(c.b), detail: c.reason, status: c.status, resolution: c.resolution });
-    return out.sort((a, b) => b.at - a.at).slice(0, limit);
+    for (const x of raw.tombstones) out.push({ at: x.at, kind: "erased", actor: x.actor, count: x.count, detail: `${x.count} ${x.count === 1 ? "memory" : "memories"} erased` });
+    for (const c of raw.conflicts) out.push({ at: c.at, kind: "conflict", entry: c.a, other: c.b, title: t(c.a), otherTitle: t(c.b), detail: c.reason, status: c.status, resolution: c.resolution });
+    return newestPage(out, limit);
   }
 
-  async graph() {
+  /**
+   * One page of the scope's graph: memories oldest first (`after` is the previous page's `next`),
+   * with the sources, parents, receipts, judgments and conflicts that belong to them. An edge
+   * belongs to the page of its first memory, so paging through gives each edge once. Promotion
+   * reviews come with the first page; the reviews route pages through all of them.
+   */
+  async graph(after: string | null = null, limit = PAGE_MAX) {
     this.init();
     const sql = this.ctx.storage.sql;
+    const { items: page, next } = this.entryPage(after, limit);
+    const ids = JSON.stringify(page.map((r) => r.id));
+    const mine = `(SELECT value FROM json_each(?))`;
     return {
-      entries: (sql.exec(`SELECT id FROM entries ORDER BY created_at`).toArray() as any[]).map((r) => this.get(r.id)),
-      sources: sql.exec(`SELECT * FROM sources`).toArray(),
-      entrySources: sql.exec(`SELECT * FROM entry_sources`).toArray(),
-      parents: sql.exec(`SELECT * FROM entry_parents`).toArray(),
-      receipts: sql.exec(`SELECT entry, session, MIN(step) AS step, MIN(at) AS first_at, COUNT(*) AS times FROM receipts GROUP BY entry, session`).toArray(),
-      reviews: sql.exec(`SELECT * FROM reviews ORDER BY at`).toArray(),
-      conflicts: sql.exec(`SELECT * FROM conflicts ORDER BY at`).toArray(),
-      relations: sql.exec(`SELECT * FROM relations WHERE action IS NOT NULL ORDER BY n`).toArray(),
+      entries: page.map((r) => this.get(r.id)),
+      sources: sql.exec(`SELECT * FROM sources WHERE id IN (SELECT source FROM entry_sources WHERE entry IN ${mine})`, ids).toArray(),
+      entrySources: sql.exec(`SELECT * FROM entry_sources WHERE entry IN ${mine}`, ids).toArray(),
+      parents: sql.exec(`SELECT * FROM entry_parents WHERE entry IN ${mine}`, ids).toArray(),
+      receipts: sql.exec(`SELECT entry, session, MIN(step) AS step, MIN(at) AS first_at, COUNT(*) AS times FROM receipts WHERE entry IN ${mine} GROUP BY entry, session`, ids).toArray(),
+      reviews: after ? [] : this.byTime("reviews", null, limit).items,
+      conflicts: sql.exec(`SELECT * FROM conflicts WHERE a IN ${mine} ORDER BY at`, ids).toArray(),
+      relations: sql.exec(`SELECT * FROM relations WHERE action IS NOT NULL AND a IN ${mine} ORDER BY n`, ids).toArray(),
+      next,
     };
   }
 
@@ -975,9 +1030,10 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { review: { ...r, status: "approved", reviewer, entry: entry.id, original: "[withheld after approval]" }, entry };
   }
 
-  async reviews() {
+  /** Promotion reviews, oldest first, one page at a time: `after` is the previous page's `next`. */
+  async reviews(after: string | null = null, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM reviews ORDER BY at`).toArray();
+    return this.byTime("reviews", after, limit);
   }
 
   async alarm() {

@@ -113,7 +113,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | POST | `/api/me/spaces/:id/admin-key` | the space's owner | A new admin token; earlier ones stop working |
 | POST | `/api/spaces/:id/admin-key` | the operator's own Worker | A new admin token for a space; earlier ones stop working. Not reachable from the internet |
 | POST | `/api/spaces/:id/erase` | the operator's own Worker | Erase memories: `{ scope, actor }` for one scope, `{ all: true, actor }` for every scope. Content, versions, sources, receipts and pending promotion reviews go; the space, scopes, sessions and id counters stay. Each erased scope keeps a tombstone (actor, time, count, no content) that `activity` shows as `erased` and `why` / `history` / `impact` report for an erased id. Not reachable from the internet |
-| GET | `activity` | admin, or the signed-in owner | One newest-first stream: writes, recalls, judge decisions, status changes, conflicts, sessions, merges, refusals |
+| GET | `activity?limit=&before=` | admin, or the signed-in owner | One newest-first stream: writes, recalls, judge decisions, status changes, conflicts, sessions, merges, refusals. `limit` defaults to 1500, at most 5000. A full page has `next`: pass it as `before` for older events. Events from one millisecond stay on one page, so a page can run slightly over `limit` |
 | GET / DELETE | `/api/spaces/:id` | admin | The space and its scopes; or delete it and all its memory (`?confirm=<id>`) |
 | GET / POST | `scopes` | admin | List scopes, or add one `{ id, label, kind, client? }` |
 | POST | `sessions` | admin, or the operator's own Worker (persistent spaces) | Start an agent session bound to one scope. Returns the agent token. `durable: true` gives a token with no expiry |
@@ -126,23 +126,26 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | POST | `remove-source` | admin | Quarantine everything a source taught, transitively |
 | POST | `rollback` | admin | Quarantine everything a session wrote |
 | POST | `promote` | admin | De-identify a memory and open a review |
+| GET | `reviews?after=&limit=` | admin | Promotion reviews, oldest first, a page at a time (paged list, below) |
 | POST | `reviews/:id` | admin | Approve or reject a promotion |
 | POST | `walls` | admin | Wall a supervisor off a scope. Pauses their live sessions |
 | POST | `changes` | admin | Record a merged change for a session |
 | POST | `retract` | agent | Retract a memory with a reason (stays in history) |
 | POST | `source-changed` | admin | A cited source moved to a new version: flag what it taught as stale, transitively |
 | POST | `reverify` | admin | Clear a stale flag after checking the memory against the new source version |
-| GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts, or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
+| GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts (paged list, `?after=&limit=`), or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
 | GET | `verify/:scope/:id` | either | Check a memory's signature over its content, origin, sources, kind, status and trust (`valid`, `kid`, and a `reason` when not valid) |
-| GET | `export/:scope` | admin | The scope as an OKF-style bundle: one Markdown file per memory, plus `log.md` and `index.md` |
+| GET | `export/:scope?after=&limit=` | admin | The scope as an OKF-style bundle, up to 500 memories a page (default 500), oldest first: one Markdown file per memory, plus `log.md` and `index.md` for that page. `next` is the cursor for `after`, `null` on the last page |
 | GET | `export?format=json` | admin | The space part of the JSON provenance export: scopes, agent sessions and recorded changes |
 | GET | `export/:scope?format=json&after=&limit=` | admin | One page (up to 500, default 200) of a scope's memories, oldest first: each with every version, sources, parents and every recall of it. `next` is the cursor for `after`, `null` on the last page |
 | POST | `relate` | agent | The agent's decision on two memories: `{ session, scope, entry, other, relation, note }` |
 | GET | `judge-config` | admin | The judge in use and the bars it must clear |
-| GET | `relations/:scope` | admin | Every judgment made on writes: relation, confidence, judge, and what Trust did |
+| GET | `relations/:scope?after=&limit=` | admin | Every judgment made on writes: relation, confidence, judge, and what Trust did (paged list, below) |
 | POST | `judge` | admin | Judge `{ newer, older[] }` without storing anything (used by `eval/`) |
-| GET | `graph` | admin | Everything, for the demo's graph view |
+| GET | `graph?limit=` / `graph?scope=&after=&limit=` | admin | The space page's graph: per scope, a page of up to 500 memories (default 500) with their sources, parents, receipts, judgments and conflicts, and the scope's promotion reviews on its first page. Each scope's `next` goes in `after`, with `scope`, for that scope's next page |
 | GET | `stats` | admin, or the signed-in owner | Stored memory count per scope, and the space total. One `COUNT(*)` per scope, cheap to poll |
+
+**Paged lists.** `relations/:scope`, `conflicts/:scope` and `reviews` still answer with a plain array, now at most 500 rows (`?limit=`, default 500), oldest first. When more remain, the `X-Next-Cursor` response header holds the value to pass as `?after=` for the next page; it is absent on the last page.
 
 **Reads for the operator's own Worker.** A `GET` through the `Operator` entrypoint (as for space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats` and `export`. Every write still needs a real token, and a request to the public Worker is unchanged, header or not.
 

@@ -442,6 +442,86 @@ await test("the judge endpoint scores a pair without storing it", async () => {
   assert.equal(out[0].relation, "contradicts");
 });
 
+// ---------- paging: list reads come a page at a time, and the pages cover everything once ----------
+await test("activity, graph, relations, conflicts, reviews and the export bundle page with cursors", async () => {
+  const raw = async (p) => {
+    const r = await fetch(`${BASE}/api/demo/${demo}${p}`, { headers: { authorization: `Bearer ${admin}` } });
+    assert.equal(r.status, 200, p);
+    return { data: await r.json(), next: r.headers.get("x-next-cursor") };
+  };
+  const key = (x) => JSON.stringify(x);
+
+  // activity: ?limit= pages, ?before=<next> goes older; together they are the whole stream once.
+  const whole = (await get("/activity?limit=5000")).data.events;
+  assert.ok(whole.length > 6, "enough activity to page");
+  const seen = [];
+  let before = null;
+  for (let n = 0; n < 200; n++) {
+    const page = (await get(`/activity?limit=3${before === null ? "" : `&before=${before}`}`)).data;
+    assert.ok(page.events.length >= Math.min(3, whole.length - seen.length), "a page is full until the end");
+    assert.ok(page.events.every((e) => before === null || e.at < before), "older than the cursor");
+    seen.push(...page.events);
+    if (page.next === null || page.next === undefined) break;
+    before = page.next;
+  }
+  assert.ok(before !== null, "the first page said there was more");
+  assert.deepEqual(seen.map(key).sort(), whole.map(key).sort(), "activity pages cover every event once");
+
+  // graph: each scope's page carries `next`; ?scope=&after= reads on.
+  const full = (await get("/graph")).data.graphs.contoso;
+  assert.equal(full.next, null, "a small scope fits in one page");
+  const ids = [], rels = [];
+  let g = (await get("/graph?limit=2")).data.graphs.contoso;
+  assert.equal(g.entries.length, 2);
+  for (let n = 0; ; n++) {
+    ids.push(...g.entries.map((e) => e.id)); rels.push(...g.relations.map((r) => r.n));
+    assert.ok(g.relations.every((r) => g.entries.some((e) => e.id === r.a)), "a judgment comes with the page of its first memory");
+    if (!g.next) break;
+    assert.ok(n < 100);
+    g = (await get(`/graph?scope=contoso&limit=2&after=${encodeURIComponent(g.next)}`)).data.graphs.contoso;
+  }
+  assert.deepEqual(ids, full.entries.map((e) => e.id), "graph pages cover every memory once, in order");
+  assert.deepEqual(rels.sort(), full.relations.map((r) => r.n).sort(), "and every judgment once");
+  assert.deepEqual(Object.keys((await get("/graph?scope=contoso")).data.graphs), ["contoso"]);
+  assert.equal((await get("/graph?scope=nope")).status, 404);
+
+  // relations, conflicts, reviews: the body stays an array; X-Next-Cursor says there is more.
+  const sp = (await post("/sessions", { scope: "northwind", agent: "pager", supervisor: "Avery" })).data;
+  for (const entry of [(await remember(sp, "northwind", { title: "Paging rule", body: "Statements are paged twenty lines at a time.", sources: [{ uri: "billing/statements.md", hash: "p0" }] })).data.id, (await remember(sp, "northwind", { title: "Paging review", body: "Invoices are paged fifty to a screen.", sources: [{ uri: "billing/ui.md", hash: "p1" }] })).data.id]) {
+    assert.equal((await post("/promote", { scope: "northwind", entry })).status, 200, "a review to page through");
+  }
+  for (const [route, total] of [["/relations/contoso", (await get("/relations/contoso")).data], ["/conflicts/contoso", (await get("/conflicts/contoso")).data], ["/reviews", (await get("/reviews")).data]]) {
+    assert.ok(total.length >= 1, `${route} has rows`);
+    const all = [];
+    let after = null;
+    for (let n = 0; n < 100; n++) {
+      const r = await raw(`${route}?limit=1${after === null ? "" : `&after=${encodeURIComponent(after)}`}`);
+      assert.ok(Array.isArray(r.data) && r.data.length === 1, `${route} page of one`);
+      all.push(...r.data);
+      if (r.next === null) break;
+      after = r.next;
+    }
+    assert.deepEqual(all.map(key), total.map(key), `${route} pages cover every row once`);
+  }
+
+  // the OKF bundle: a page of memories, with log.md and index.md for that page.
+  const bundle = (await get("/export/contoso")).data;
+  assert.equal(bundle.next, null);
+  const files = [];
+  let after = null;
+  for (let n = 0; n < 100; n++) {
+    const b = (await get(`/export/contoso?limit=2${after === null ? "" : `&after=${encodeURIComponent(after)}`}`)).data;
+    const mine = b.files.filter((f) => f.path.startsWith("entries/"));
+    assert.ok(mine.length <= 2);
+    for (const f of mine) assert.ok(b.files.find((x) => x.path === "index.md").content.includes(f.path), "index lists the page");
+    files.push(...mine.map((f) => f.path));
+    if (!b.next) break;
+    after = b.next;
+  }
+  assert.ok(after !== null, "contoso needs more than one page of two");
+  assert.deepEqual(files, bundle.files.filter((f) => f.path.startsWith("entries/")).map((f) => f.path), "bundle pages cover every memory once");
+});
+
 // ---------- stats: stored memory count by scope, per space ----------
 {
   const mk = async () => {

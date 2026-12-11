@@ -7,6 +7,7 @@ import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
 import { keks, type KeyEnv } from "./keys";
+import { limitParam, newestPage, PAGE_MAX } from "./page";
 
 export { Registry, Scope };
 
@@ -42,6 +43,13 @@ function validScope(s: any): ScopeDef {
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const fail = (message: string, status = 400) => json({ error: message }, status);
+// A list read, one page at a time. The body stays a plain array, as before paging; when more
+// remain, X-Next-Cursor holds the value to pass as ?after= for the next page.
+const paged = ({ items, next }: { items: unknown[]; next: string | null }) => {
+  const res = json(items);
+  if (next !== null) res.headers.set("x-next-cursor", next);
+  return res;
+};
 
 // A 404 for a browser page, in the same plain style as the sign-in pages in auth.ts.
 const notFoundPage = () =>
@@ -457,7 +465,8 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         case "relations": {
           { const denied = needAdmin(); if (denied) return denied; }
           { const bad = requireScope(parts[4]); if (bad) return bad; }
-          return json(await scopeStub(parts[4]).relations());
+          const after = Math.max(0, Math.floor(Number(url.searchParams.get("after"))) || 0);
+          return paged(await scopeStub(parts[4]).relations(after, limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
         }
 
         case "recall": {
@@ -536,7 +545,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         case "reviews": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (!precedent) return fail("This space has no precedent scope.", 400);
-          if (req.method === "GET") return json(await scopeStub(precedent).reviews());
+          if (req.method === "GET") return paged(await scopeStub(precedent).reviews(url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
           const out = await scopeStub(precedent).decideReview(parts[4], !!body.approve, body.reviewer ?? "reviewer", scopeDef(precedent)?.prefix ?? precedent);
           await reg.logEvent(body.reviewer ?? "reviewer", "review", precedent, out.review.status, `${parts[4]}${out.entry ? ` -> ${out.entry.id}` : ""}`);
           return json(out);
@@ -593,7 +602,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method === "GET") {
             { const bad = requireScope(parts[4]); if (bad) return bad; }
-            return json(await scopeStub(parts[4]).conflicts());
+            return paged(await scopeStub(parts[4]).conflicts(url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
           }
           { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).resolveConflict(parts[4], body.decision, body.reviewer ?? "reviewer", body.note ?? "");
@@ -624,26 +633,37 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           }
           const sc = scopeDef(parts[4]);
           if (!sc) return fail("Unknown scope", 404);
-          return json(await scopeStub(sc.id).exportBundle(sc.label));
+          // The OKF bundle, a page of memories at a time (?after=&limit=, at most 500): follow `next`.
+          return json(await scopeStub(sc.id).exportBundle(sc.label, url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
         }
 
         // GET activity -> one time-ordered stream of what happened in the space: writes, recalls,
-        // judge decisions, status changes, conflicts, sessions, merges and refusals. ?limit=, default 1500.
+        // judge decisions, status changes, conflicts, sessions, merges and refusals. ?limit=, default
+        // 1500, at most 5000. A full page carries `next`: pass it as ?before= for older events. Events
+        // from the same millisecond stay on one page, so a page can run a little over the limit.
         case "activity": {
           { const denied = needAdmin(); if (denied) return denied; }
-          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 1500));
+          const limit = limitParam(url.searchParams.get("limit"), 1500, 5000);
+          const b = Number(url.searchParams.get("before"));
+          const before = url.searchParams.has("before") && Number.isFinite(b) ? b : Number.MAX_SAFE_INTEGER;
           const events: any[] = [];
-          for (const sc of spaceScopes) for (const e of await scopeStub(sc.id).activity(limit)) events.push({ ...e, scope: sc.id });
-          events.push(...(await reg.activity(limit)));
-          events.sort((a, b) => b.at - a.at);
-          return json({ events: events.slice(0, limit), sessions: (await reg.state()).sessions, scopes: spaceScopes });
+          for (const sc of spaceScopes) for (const e of await scopeStub(sc.id).activity(limit, before)) events.push({ ...e, scope: sc.id });
+          events.push(...(await reg.activity(limit, before)));
+          const page = newestPage(events, limit);
+          const next = page.length >= limit ? page[page.length - 1].at : null;
+          return json({ events: page, next, sessions: (await reg.state()).sessions, scopes: spaceScopes });
         }
 
         case "graph": {
           { const denied = needAdmin(); if (denied) return denied; }
           const state = await reg.state();
           const scopes: Record<string, unknown> = {};
-          for (const s of spaceScopes) scopes[s.id] = await scopeStub(s.id).graph();
+          // Each scope's graph is one page (?limit=, default and at most 500 memories) with its own
+          // `next`. ?scope=<id>&after=<next> returns the following page of that scope alone.
+          const limit = limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX);
+          const only = url.searchParams.get("scope");
+          if (only !== null && !scopeDef(only)) return fail("Unknown scope", 404);
+          for (const s of spaceScopes) if (only === null || s.id === only) scopes[s.id] = await scopeStub(s.id).graph(only === null ? null : url.searchParams.get("after"), limit);
           return json({ ...state, graphs: scopes });
         }
 

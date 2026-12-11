@@ -26,6 +26,7 @@
   const clock = (t) => new Date(t).toLocaleTimeString([], matchMedia("(max-width: 860px)").matches ? { hour: "numeric", minute: "2-digit" } : { hour: "numeric", minute: "2-digit", second: "2-digit" });
 
   // ---------- loading ----------
+  const MAX_PAGES = 20; // graph pages per scope (500 memories each) before the page stops loading
   async function get(path) {
     const r = await fetch(`/api/spaces/${id}${path}`, { headers: key ? { authorization: `Bearer ${key}` } : {} });
     if (r.status === 401 || r.status === 403) throw Object.assign(new Error("denied"), { denied: true });
@@ -38,10 +39,19 @@
     try {
       const [info, graph, act] = await Promise.all([get(""), get("/graph"), get("/activity")]);
       const entries = [], relations = [], conflicts = [], receipts = [];
-      for (const g of Object.values(graph.graphs)) {
-        entries.push(...g.entries); relations.push(...g.relations); conflicts.push(...g.conflicts); receipts.push(...g.receipts);
-      }
-      data = { info, entries, byId: new Map(entries.map((e) => [e.id, e])), relations, conflicts, receipts, events: act.events, sessions: act.sessions };
+      const add = (g) => { entries.push(...g.entries); relations.push(...g.relations); conflicts.push(...g.conflicts); receipts.push(...g.receipts); };
+      // The graph comes a page of memories per scope at a time: follow each scope's `next`, up to
+      // MAX_PAGES pages, so a very large space still opens and says it is showing only part.
+      let partial = false;
+      await Promise.all(Object.entries(graph.graphs).map(async ([scope, g]) => {
+        add(g);
+        for (let n = 1; g.next; n++) {
+          if (n >= MAX_PAGES) { partial = true; break; }
+          g = (await get(`/graph?scope=${encodeURIComponent(scope)}&after=${encodeURIComponent(g.next)}`)).graphs[scope];
+          add(g);
+        }
+      }));
+      data = { info, entries, byId: new Map(entries.map((e) => [e.id, e])), relations, conflicts, receipts, events: act.events, sessions: act.sessions, partial };
       $("keyform").hidden = true;
       render();
     } catch (e) {
@@ -74,6 +84,7 @@
     $("summary").textContent = entries.length
       ? `${entries.length} ${entries.length === 1 ? "memory" : "memories"} from ${agents.size} ${agents.size === 1 ? "agent" : "agents"}${parts.length ? `. ${parts.join(", ")}.` : ", all active."}`
       : "No memories yet. They appear here as agents write them.";
+    if (data.partial) $("summary").textContent += ` Showing the oldest ${entries.length} memories; export the space to see the rest.`;
     buildMemoryControls();
     buildActivityControls();
     route();

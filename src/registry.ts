@@ -398,16 +398,19 @@ export class Registry extends DurableObject<RegistryEnv> {
     };
   }
 
-  /** Sessions, merges and the audit trail as activity events, newest first. */
-  async activity(limit: number) {
+  /** Sessions, merges and the audit trail as activity events, newest first, before `before` (see Scope.activity). */
+  async activity(limit: number, before = Number.MAX_SAFE_INTEGER) {
     this.init();
     const sql = this.ctx.storage.sql;
+    // The newest `limit` rows before the cursor, plus every row tied with the last one's time.
+    const newest = (table: string, where: string) =>
+      sql.exec(`SELECT * FROM ${table} WHERE ${where} at < ?1 AND at >= IFNULL((SELECT at FROM ${table} WHERE ${where} at < ?1 ORDER BY at DESC LIMIT 1 OFFSET ?2), 0) ORDER BY at DESC`, before, limit - 1).toArray() as any[];
     const out: any[] = [];
-    for (const r of sql.exec(`SELECT * FROM audit ORDER BY n DESC LIMIT ?`, limit).toArray() as any[]) {
-      if (r.action === "authenticate") continue; // unknown-token noise; refusals that matter are logged by authorize
+    // "authenticate" rows are unknown-token noise; refusals that matter are logged by authorize.
+    for (const r of newest("audit", "action != 'authenticate' AND")) {
       out.push({ at: r.at, kind: r.outcome === "denied" || r.outcome === "rejected" ? "refused" : r.action === "start_session" ? "session" : r.action === "end_session" ? "session_end" : r.action === "source_changed" ? "source_changed" : "admin", actor: r.actor, action: r.action, scope: r.scope, outcome: r.outcome, detail: r.detail });
     }
-    for (const c of sql.exec(`SELECT * FROM changes ORDER BY at DESC LIMIT ?`, limit).toArray() as any[]) {
+    for (const c of newest("changes", "")) {
       out.push({ at: c.at, kind: "change", session: c.session, ref: c.ref, detail: c.title });
     }
     return out;
