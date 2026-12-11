@@ -755,6 +755,68 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   });
 }
 
+// ---------- quotas: the operator sets per-space limits, core meters and enforces them ----------
+{
+  const made = (await op("POST", "/spaces", { name: "Quotas", scopes: [{ id: "proj", kind: "project" }] })).data;
+  const space = made.space;
+  const adm = made.adminToken;
+  const s = (await api("POST", `/spaces/${space}/sessions`, { scope: "proj", agent: "metered", supervisor: "Quinn" }, adm)).data;
+  const write = (n) => api("POST", `/spaces/${space}/remember`, { title: `Rule ${n}`, body: `Quota rule number ${n} is written down.`, sources: [{ uri: `q/${n}.md`, hash: `h${n}` }] }, s.token);
+  const usage = async () => (await api("GET", `/spaces/${space}/usage`, undefined, adm)).data;
+
+  await test("quotas: core meters requests, writes and recalls per space", async () => {
+    const before = await usage();
+    assert.deepEqual(before.quotas, {}, "no limits until the operator sets some");
+    assert.match(before.month, /^\d{4}-\d{2}$/);
+    assert.equal((await write(1)).status, 200);
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "quota rule" }, s.token)).status, 200);
+    const after = await usage();
+    assert.equal(after.usage.writes - before.usage.writes, 1);
+    assert.equal(after.usage.recalls - before.usage.recalls, 1);
+    assert.equal(after.usage.requests - before.usage.requests, 2, "every authenticated request counts once; reading usage is free");
+    assert.equal(after.months[0].month, after.month);
+  });
+
+  await test("quotas: only the operator sets them, and bad values are refused", async () => {
+    const pub = await fetch(`${BASE}/api/spaces/${space}/quotas`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${adm}` }, body: JSON.stringify({ writes_per_month: 1000000 }) });
+    assert.equal(pub.status, 404, "not even the space's admin can raise its own limits");
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { nope: 3 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: -1 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: 1.5 })).status, 400);
+    assert.equal((await op("POST", "/spaces/nosuchspace/quotas", { writes_per_month: 3 })).status, 404);
+  });
+
+  await test("quotas: over a limit is 429 with Retry-After, and lifting it lets requests through", async () => {
+    const used = (await usage()).usage.writes;
+    const set = (await op("POST", `/spaces/${space}/quotas`, { writes_per_month: used + 1, actor: "billing" })).data;
+    assert.equal(set.quotas.writes_per_month, used + 1);
+    assert.equal((await write(2)).status, 200, "the last write within the limit");
+    const res = await fetch(`${BASE}/api/spaces/${space}/remember`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${s.token}` }, body: JSON.stringify({ title: "Rule 3", body: "Quota rule number 3 is written down." }) });
+    assert.equal(res.status, 429);
+    assert.ok(Number(res.headers.get("retry-after")) > 0);
+    const err = await res.json();
+    assert.equal(err.quota, "writes_per_month");
+    assert.equal(err.limit, used + 1);
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "quota rule" }, s.token)).status, 200, "recalls have their own quota");
+    assert.equal((await usage()).usage.writes, used + 1, "a refused write isn't counted");
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: null })).status, 200);
+    assert.equal((await write(3)).status, 200, "no limit again");
+
+    await op("POST", `/spaces/${space}/quotas`, { requests_per_minute: 1 });
+    const limited = await api("GET", `/spaces/${space}/scopes`, undefined, adm);
+    // The minute may roll over between calls; either way one of two quick reads is refused or the window reset.
+    const second = limited.status === 429 ? limited : await api("GET", `/spaces/${space}/scopes`, undefined, adm);
+    assert.equal(second.status, 429);
+    assert.equal(second.data.quota, "requests_per_minute");
+    const u = await usage();
+    assert.equal(u.quotas.requests_per_minute, 1, "usage is still readable over quota");
+    assert.equal((await api("GET", `/spaces/${space}/usage`, undefined, s.token)).status, 403, "agents can't read usage");
+    assert.equal((await op("GET", `/spaces/${space}/usage`, undefined, { "x-trust-internal-read": "1" })).status, 200, "the operator reads usage");
+    await op("POST", `/spaces/${space}/quotas`, { requests_per_minute: 0 });
+    assert.equal((await api("GET", `/spaces/${space}/scopes`, undefined, adm)).status, 200);
+  });
+}
+
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
 {
   const def = { name: "Erase", scopes: [{ id: "client-a", kind: "matter", client: "Acme" }, { id: "client-b", kind: "matter", client: "Globex" }, { id: "firm", kind: "precedent" }] };

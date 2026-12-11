@@ -138,7 +138,7 @@ const OPERATOR: Via = { operator: true };
  * The header keeps the operator's other calls from reading as admin by accident; a public caller can
  * send it, and it changes nothing for them.
  */
-const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "retention", "export"]);
+const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "usage", "retention", "export"]);
 function internalRead(req: Request, via: Via, action: string | undefined) {
   return via.operator && req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && INTERNAL_READS.has(action ?? "");
 }
@@ -321,6 +321,22 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           return fail((err as Error).message, 400);
         }
       }
+      // POST /api/spaces/:id/quotas -> set a space's quotas, from the operator's own Worker only (as
+      // erase above): { requests_per_minute, requests_per_month, writes_per_month, recalls_per_month },
+      // each a whole number, or 0 / null for no limit; keys left out stay as they are. Answers with
+      // the space's usage, as GET usage does. A request over a quota gets 429 with Retry-After.
+      if (parts[1] === "spaces" && parts[3] === "quotas" && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return fail("quotas needs an object of limits", 400);
+        const { actor, ...limits } = body;
+        try {
+          return json({ space: parts[2], ...(await reg.setQuotas(limits, `operator:${String(actor || "operator").slice(0, 200)}`)) });
+        } catch (err) {
+          return fail((err as Error).message, 400);
+        }
+      }
       // POST /api/spaces/:id/resign -> recover signatures after a signing-key rotation or loss, from the
       // operator's own Worker only (as erase above). { scope } or { all: true }, with { actor }.
       // Memories signed with TRUST_SIGNING_KEY_PREVIOUS are re-signed with the current key. Ones whose
@@ -383,6 +399,18 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         if (body.session && body.session !== agent.id) return fail(`This token is for session ${agent.id}, not ${body.session}.`, 403);
         return null;
       };
+      // Quotas: every request made with a token (or by the signed-in owner) is metered against the
+      // limits the operator set for this space; remember also counts as a write, recall as a recall.
+      // Reading usage is never refused, so a client over its quota can still see why.
+      if ((caller || ownerReading) && action !== "usage") {
+        const kind = req.method === "POST" && action === "remember" ? "write" : req.method === "POST" && action === "recall" ? "recall" : "request";
+        const m = await reg.meter(kind);
+        if (!m.ok) {
+          const res = json({ error: `This space is over its quota: ${m.quota} is ${m.limit}.`, quota: m.quota, limit: m.limit, used: m.used }, 429);
+          res.headers.set("retry-after", String(m.retryAfter));
+          return res;
+        }
+      }
       // Reads of one scope: the admin may read any; an agent only what authorize() allows.
       const canRead = async (scope: string) => {
         if (isAdmin) return null;
@@ -714,6 +742,14 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method !== "GET") return fail("Not found", 404);
           return json(await reg.retention());
+        }
+
+        // GET usage -> this month's metered requests, writes and recalls, the last twelve months,
+        // and the quotas the operator set (none means no limit).
+        case "usage": {
+          { const denied = needAdmin(); if (denied) return denied; }
+          if (req.method !== "GET") return fail("Not found", 404);
+          return json(await reg.usage());
         }
 
         case "stats": {
