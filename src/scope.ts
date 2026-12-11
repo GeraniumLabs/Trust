@@ -5,6 +5,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
 import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
+import { migrate, SCOPE_MIGRATIONS } from "./schema";
 import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
@@ -58,29 +59,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   private init() {
     if (this.ready) return;
     const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entries (
-      id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, status TEXT, trust TEXT, derivation TEXT,
-      origin_agent TEXT, origin_session TEXT, origin_supervisor TEXT, origin_step INTEGER,
-      version INTEGER, created_at INTEGER, updated_at INTEGER, signature TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS conflicts (id TEXT PRIMARY KEY, a TEXT, b TEXT, reason TEXT, status TEXT, resolution TEXT, reviewer TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_versions (id TEXT, version INTEGER, status TEXT, body TEXT, actor TEXT, note TEXT, at INTEGER, PRIMARY KEY (id, version))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, uri TEXT, hash TEXT, kind TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_sources (entry TEXT, source TEXT, PRIMARY KEY (entry, source))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_parents (entry TEXT, parent TEXT, PRIMARY KEY (entry, parent))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS receipts (n INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT, version INTEGER, session TEXT, step INTEGER, rank INTEGER, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, from_ref TEXT, title TEXT, original TEXT, proposed TEXT, removed TEXT, status TEXT, reviewer TEXT, entry TEXT, at INTEGER)`);
-    // Every judgment the judge made on a write, kept for audit and for calibrating thresholds.
-    sql.exec(`CREATE TABLE IF NOT EXISTS relations (n INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, b TEXT, relation TEXT, confidence REAL, judge TEXT, fallback TEXT, ms INTEGER, action TEXT, at INTEGER)`);
-    // A write judged to duplicate an existing entry: its origin and sources, kept on that entry.
-    sql.exec(`CREATE TABLE IF NOT EXISTS corroborations (n INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT, agent TEXT, session TEXT, supervisor TEXT, step INTEGER, sources TEXT, judge TEXT, confidence REAL, at INTEGER)`);
-    // Pairs the judge wasn't sure about. No action was taken; the agent was told and decides.
-    sql.exec(`CREATE TABLE IF NOT EXISTS unsure (id TEXT PRIMARY KEY, entry TEXT, other TEXT, first_rel TEXT, first_conf REAL, first_judge TEXT, second_rel TEXT, second_conf REAL, second_judge TEXT, status TEXT, decided_by TEXT, decision TEXT, at INTEGER)`);
-    // Erasures: what was erased, by whom and when, never what it said. The custody record of a
-    // deliberate deletion, so the chain shows an erasure rather than a gap.
-    sql.exec(`CREATE TABLE IF NOT EXISTS tombstones (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, count INTEGER, up_to INTEGER)`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS receipts_entry ON receipts (entry)`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS entries_session ON entries (origin_session)`);
+    migrate(this.ctx.storage, SCOPE_MIGRATIONS);
+    // Full-text search is optional (LIKE matching stands in), so it stays outside the migrations.
     try {
       sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(id UNINDEXED, title, body)`);
       this.fts = true;

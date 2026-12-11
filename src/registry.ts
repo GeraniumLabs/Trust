@@ -3,6 +3,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
+import { migrate, REGISTRY_MIGRATIONS } from "./schema";
 import { importWrappedKey, keks, newWrappedKey, unwrap, wrap, type KeyEnv, type WrappedKey } from "./keys";
 
 export interface RegistryEnv extends KeyEnv {
@@ -41,19 +42,7 @@ export class Registry extends DurableObject<RegistryEnv> {
 
   private init() {
     if (this.ready) return;
-    const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, label TEXT, client TEXT, kind TEXT, prefix TEXT)`);
-    try {
-      sql.exec(`ALTER TABLE scopes ADD COLUMN prefix TEXT`); // spaces created before prefixes were stored
-    } catch {}
-    sql.exec(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, scope TEXT, agent TEXT, supervisor TEXT, status TEXT, started_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS walls (supervisor TEXT, scope TEXT, reason TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, session TEXT, ref TEXT, title TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT, session TEXT, created_at INTEGER, expires_at INTEGER, revoked_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS audit (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, scope TEXT, outcome TEXT, detail TEXT)`);
-    // The space's signing keys, each wrapped under the master key (see keys.ts). Never returned unwrapped.
-    sql.exec(`CREATE TABLE IF NOT EXISTS signing_keys (kid TEXT PRIMARY KEY, alg TEXT, state TEXT, wrapped TEXT, kek_id TEXT, created_at INTEGER, changed_at INTEGER, by TEXT)`);
+    migrate(this.ctx.storage, REGISTRY_MIGRATIONS);
     this.ready = true;
   }
 

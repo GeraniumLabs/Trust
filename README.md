@@ -31,6 +31,7 @@ npm run deploy       # your own workers.dev URL, shareable as-is
 | Worker (`src/index.ts`) | API and MCP router. Static files come from `public/`: the landing page at `/`, a four-step walk-through at `/try/`, the full interactive demo at `/demo/` |
 | Registry DO (`src/registry.ts`) | One per demo: scopes, sessions, walls, merged changes, audit trail. Authorizes every read and write |
 | Scope DO (`src/scope.ts`) | One per scope: SQLite tables for entries, append-only versions, sources, derivation links, recall receipts, promotion reviews, judge relations, corroborations |
+| Schema (`src/schema.ts`) | Versioned migrations for both DOs. Each object stores `schema_version` in its `meta` table and, on first use after a deploy, runs every newer migration in order, each in one transaction. To change a table, append a migration to `REGISTRY_MIGRATIONS` or `SCOPE_MIGRATIONS`; never edit or reorder one that has shipped. An object whose stored version is newer than the code refuses to start, so a rollback can't write to data a newer deploy migrated |
 | Judge (`src/judge.ts`) | Decides how a new memory relates to existing ones. Speaks the System One API, so Clef, Clef-Flash, Kev and Jev are interchangeable |
 
 Origin is attached by the server from the session. Agents can add sources but can't claim an origin. An entry with no sources is stored as `unverified`, the lowest trust tier.
