@@ -112,6 +112,8 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | GET | `/api/me`, `/api/me/spaces` | signed in | Who's signed in; their spaces (no keys) |
 | POST | `/api/me/spaces/:id/admin-key` | the space's owner | A new admin token; earlier ones stop working |
 | POST | `/api/spaces/:id/admin-key` | the operator's own Worker | A new admin token for a space; earlier ones stop working. Not reachable from the internet |
+| POST | `/api/spaces/:id/retention` | the operator's own Worker | Set the space's retention policy: `audit_days`, `receipts_days`, `relations_days`, `versions_days` (days, fractions allowed), or `0` / `null` to keep that kind forever; keys left out stay. No policy, the default, means nothing is ever pruned. Not reachable from the internet |
+| POST | `/api/spaces/:id/prune` | the operator's own Worker | Prune the space by its policy now (otherwise it runs at most once a day, on a write). Each kind is pruned up to 5000 rows a run; `more` says whether a scope has more to go. Not reachable from the internet |
 | POST | `/api/spaces/:id/erase` | the operator's own Worker | Erase memories: `{ scope, actor }` for one scope, `{ all: true, actor }` for every scope. Content, versions, sources, receipts and pending promotion reviews go; the space, scopes, sessions and id counters stay. Each erased scope keeps a tombstone (actor, time, count, no content) that `activity` shows as `erased` and `why` / `history` / `impact` report for an erased id. Not reachable from the internet |
 | GET | `activity?limit=&before=` | admin, or the signed-in owner | One newest-first stream: writes, recalls, judge decisions, status changes, conflicts, sessions, merges, refusals. `limit` defaults to 1500, at most 5000. A full page has `next`: pass it as `before` for older events. Events from one millisecond stay on one page, so a page can run slightly over `limit` |
 | GET / DELETE | `/api/spaces/:id` | admin | The space and its scopes; or delete it and all its memory (`?confirm=<id>`) |
@@ -143,11 +145,14 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | GET | `relations/:scope?after=&limit=` | admin | Every judgment made on writes: relation, confidence, judge, and what Trust did (paged list, below) |
 | POST | `judge` | admin | Judge `{ newer, older[] }` without storing anything (used by `eval/`) |
 | GET | `graph?limit=` / `graph?scope=&after=&limit=` | admin | The space page's graph: per scope, a page of up to 500 memories (default 500) with their sources, parents, receipts, judgments and conflicts, and the scope's promotion reviews on its first page. Each scope's `next` goes in `after`, with `scope`, for that scope's next page |
+| GET | `retention` | admin, or the signed-in owner | The retention policy (empty: nothing is pruned) and when the space was last pruned |
 | GET | `stats` | admin, or the signed-in owner | Stored memory count per scope, and the space total. One `COUNT(*)` per scope, cheap to poll |
+
+**Retention.** Off unless the operator sets a policy for a space. A policy prunes, past its age: recall receipts, judgment records (`relations`), the audit, and a memory's in-between versions. A memory's first version (who wrote it, from what) and its current version always stay, as do the memories, their sources and parents, conflicts and erase tombstones, so `why`, `verify` and the export still hold. Pruned receipts no longer show in `impact`, and `history` skips pruned versions. Each prune is written to the audit.
 
 **Paged lists.** `relations/:scope`, `conflicts/:scope` and `reviews` still answer with a plain array, now at most 500 rows (`?limit=`, default 500), oldest first. When more remain, the `X-Next-Cursor` response header holds the value to pass as `?after=` for the next page; it is absent on the last page.
 
-**Reads for the operator's own Worker.** A `GET` through the `Operator` entrypoint (as for space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats` and `export`. Every write still needs a real token, and a request to the public Worker is unchanged, header or not.
+**Reads for the operator's own Worker.** A `GET` through the `Operator` entrypoint (as for space creation and `admin-key`) that sends `X-Trust-Internal-Read: 1` counts as admin for these reads only: the space itself, `scopes`, `activity`, `graph`, `history`, `why`, `impact`, `conflicts`, `stats`, `retention` and `export`. Every write still needs a real token, and a request to the public Worker is unchanged, header or not.
 
 ## The judge
 

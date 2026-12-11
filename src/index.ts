@@ -2,7 +2,7 @@
 // Worker = API router + static demo page. Registry DO authorizes; Scope DOs store.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { Registry, type ScopeDef } from "./registry";
+import { Registry, type RetentionKey, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
@@ -106,6 +106,16 @@ function influenced(recalledBy: any[], changes: any[]) {
 }
 
 const DAY = 24 * 3600 * 1000;
+
+/** Prune a space by its retention policy: each scope, then the audit. Logged to the audit. */
+async function pruneSpace(env: Env, space: string, reg: Registry, policy: Partial<Record<RetentionKey, number>>, actor: string) {
+  const scopes: Record<string, { receipts: number; relations: number; versions: number; more: boolean }> = {};
+  for (const d of await reg.scopes()) scopes[d.id] = await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).prune(policy);
+  const audit = await reg.pruneAudit(policy.audit_days);
+  const total = (k: "receipts" | "relations" | "versions") => Object.values(scopes).reduce((n, s) => n + s[k], 0);
+  await reg.logPrune(actor, `receipts ${total("receipts")}, relations ${total("relations")}, versions ${total("versions")}, audit ${audit}`);
+  return { scopes, audit };
+}
 const limitOf = (v: string | undefined, d: number) => (v === undefined || v === "" || isNaN(Number(v)) ? d : Math.max(0, Number(v)));
 
 /**
@@ -128,7 +138,7 @@ const OPERATOR: Via = { operator: true };
  * The header keeps the operator's other calls from reading as admin by accident; a public caller can
  * send it, and it changes nothing for them.
  */
-const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "export"]);
+const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "retention", "export"]);
 function internalRead(req: Request, via: Via, action: string | undefined) {
   return via.operator && req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && INTERNAL_READS.has(action ?? "");
 }
@@ -288,6 +298,29 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         }
         return json({ space, erased, total: erased.reduce((n, e) => n + e.count, 0) });
       }
+      // POST /api/spaces/:id/retention -> set the space's retention policy, from the operator's own
+      // Worker only (as erase above). { audit_days, receipts_days, relations_days, versions_days },
+      // each days (fractions allowed), or 0 / null to keep that kind forever; keys left out stay.
+      // No policy, the default, means nothing is pruned. POST /api/spaces/:id/prune runs a prune
+      // now; otherwise one runs at most once a day, on a write to the space.
+      if (parts[1] === "spaces" && (parts[3] === "retention" || parts[3] === "prune") && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        const actor = `operator:${String(body?.actor || "operator").slice(0, 200)}`;
+        if (parts[3] === "prune") {
+          const policy = await reg.claimPrune(true);
+          if (!policy) return json({ space: parts[2], policy: {}, pruned: null });
+          return json({ space: parts[2], policy, pruned: await pruneSpace(env, parts[2], reg, policy, actor) });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return fail("retention needs an object of settings", 400);
+        const { actor: _a, ...settings } = body;
+        try {
+          return json({ space: parts[2], ...(await reg.setRetention(settings, actor)) });
+        } catch (err) {
+          return fail((err as Error).message, 400);
+        }
+      }
       // POST /api/spaces/:id/resign -> recover signatures after a signing-key rotation or loss, from the
       // operator's own Worker only (as erase above). { scope } or { all: true }, with { actor }.
       // Memories signed with TRUST_SIGNING_KEY_PREVIOUS are re-signed with the current key. Ones whose
@@ -329,6 +362,12 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       if (!(await reg.exists())) return fail("This demo has expired. Start a new one.", 410);
       await reg.countOp();
       const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
+      // Retention: a space with a policy is pruned at most once a day, on a write (growth comes from
+      // writes, and reads stay one call cheaper). Without a policy this never prunes anything.
+      if (req.method === "POST" && action === "remember") {
+        const policy = await reg.claimPrune();
+        if (policy) await pruneSpace(env, demo, reg, policy, "retention");
+      }
 
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
@@ -670,6 +709,13 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         // GET stats -> stored memory count per scope and the space total, for dashboards and plan
         // caps. One COUNT(*) per scope DO; entries are never deleted row-by-row, so this is a
         // short in-memory scan, cheap enough to call daily per space.
+        // GET retention -> the policy the operator set (empty: nothing is pruned) and when it last ran.
+        case "retention": {
+          { const denied = needAdmin(); if (denied) return denied; }
+          if (req.method !== "GET") return fail("Not found", 404);
+          return json(await reg.retention());
+        }
+
         case "stats": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method !== "GET") return fail("Not found", 404);
