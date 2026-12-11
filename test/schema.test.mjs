@@ -45,7 +45,7 @@ const columns = (st, t) => st.db.prepare(`SELECT name FROM pragma_table_info(?)`
 await test("a new Registry and a new Scope get every table and the latest version", async () => {
   const reg = storage();
   assert.equal(S.migrate(reg, S.REGISTRY_MIGRATIONS), S.REGISTRY_MIGRATIONS.length);
-  for (const t of ["meta", "scopes", "sessions", "walls", "changes", "tokens", "audit", "signing_keys"]) assert.ok(tables(reg).includes(t), t);
+  for (const t of ["meta", "scopes", "sessions", "walls", "changes", "tokens", "audit", "signing_keys", "usage", "quotas"]) assert.ok(tables(reg).includes(t), t);
   assert.ok(columns(reg, "scopes").includes("prefix"));
   const scope = storage();
   assert.equal(S.migrate(scope, S.SCOPE_MIGRATIONS), S.SCOPE_MIGRATIONS.length);
@@ -61,18 +61,18 @@ await test("a Registry from before versioning (no version, no prefix column) is 
   assert.ok(columns(reg, "scopes").includes("prefix"), "the column the old try/catch ALTER added");
   assert.deepEqual(reg.db.prepare(`SELECT id, prefix FROM scopes`).all().map((r) => ({ ...r })), [{ id: "acme", prefix: null }], "rows kept");
   assert.equal(reg.db.prepare(`SELECT v FROM meta WHERE k = 'session'`).get().v, "7", "counters kept");
-  assert.equal(version(reg), 2);
+  assert.equal(version(reg), S.REGISTRY_MIGRATIONS.length);
 });
 
 await test("running again changes nothing", async () => {
   const reg = storage();
   S.migrate(reg, S.REGISTRY_MIGRATIONS);
   let ran = 0;
-  const more = [...S.REGISTRY_MIGRATIONS, { version: 3, name: "count", up: () => ran++ }];
+  const more = [...S.REGISTRY_MIGRATIONS, { version: S.REGISTRY_MIGRATIONS.length + 1, name: "count", up: () => ran++ }];
   S.migrate(reg, more);
   S.migrate(reg, more);
   assert.equal(ran, 1, "each migration runs once");
-  assert.equal(version(reg), 3);
+  assert.equal(version(reg), S.REGISTRY_MIGRATIONS.length + 1);
 });
 
 await test("a failed migration rolls back and leaves the version where it was", async () => {

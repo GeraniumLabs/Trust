@@ -37,6 +37,13 @@ export interface ScopeDef {
 
 export type Caller = { kind: "admin" } | { kind: "agent"; session: SessionInfo };
 
+/** Per-space limits the operator can set. Unset means no limit. */
+export const QUOTA_KEYS = ["requests_per_minute", "requests_per_month", "writes_per_month", "recalls_per_month"] as const;
+export type QuotaKey = (typeof QUOTA_KEYS)[number];
+/** What one request counts as, besides a request: a write (remember), a recall, or neither. */
+export type Meter = "request" | "write" | "recall";
+const monthOf = (t: number) => new Date(t).toISOString().slice(0, 7);
+
 export class Registry extends DurableObject<RegistryEnv> {
   private ready = false;
 
@@ -294,6 +301,94 @@ export class Registry extends DurableObject<RegistryEnv> {
     if (limit > 0 && rows.length >= limit) return { ok: false, count: rows.length, retryAfter: Math.ceil((rows[0].at + windowMs - now) / 1000) };
     sql.exec(`INSERT INTO hits VALUES (?)`, now);
     return { ok: true, count: rows.length + 1, retryAfter: 0 };
+  }
+
+  // ---------- quotas and metering ----------
+
+  private quotaMap(): Partial<Record<QuotaKey, number>> {
+    const out: Partial<Record<QuotaKey, number>> = {};
+    for (const r of this.ctx.storage.sql.exec(`SELECT k, v FROM quotas`).toArray() as any[]) out[r.k as QuotaKey] = Number(r.v);
+    return out;
+  }
+
+  private used(period: string, kind: string): number {
+    return Number((this.ctx.storage.sql.exec(`SELECT n FROM usage WHERE period = ? AND kind = ?`, period, kind).toArray()[0] as any)?.n ?? 0);
+  }
+
+  /**
+   * Meter one authenticated request to this space, against the operator's quotas. Every request
+   * counts once; a write (remember) or a recall also counts as one. A request over a quota is
+   * refused and not counted, so a throttled client doesn't push its own limit further away.
+   */
+  async meter(kind: Meter): Promise<{ ok: true } | { ok: false; quota: QuotaKey; limit: number; used: number; retryAfter: number }> {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const month = monthOf(now);
+    const minute = `min:${Math.floor(now / 60_000)}`;
+    const q = this.quotaMap();
+    const toNextMonth = () => { const d = new Date(now); return Math.ceil((Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - now) / 1000); };
+    const checks: [QuotaKey, string, string, () => number][] = [
+      ["requests_per_minute", minute, "requests", () => Math.ceil((60_000 - (now % 60_000)) / 1000)],
+      ["requests_per_month", month, "requests", toNextMonth],
+      ...(kind === "write" ? [["writes_per_month", month, "writes", toNextMonth] as [QuotaKey, string, string, () => number]] : []),
+      ...(kind === "recall" ? [["recalls_per_month", month, "recalls", toNextMonth] as [QuotaKey, string, string, () => number]] : []),
+    ];
+    for (const [key, period, k, retry] of checks) {
+      const limit = q[key];
+      if (!limit) continue;
+      const used = this.used(period, k);
+      if (used >= limit) return { ok: false, quota: key, limit, used, retryAfter: retry() };
+    }
+    const bump = (period: string, k: string) => sql.exec(`INSERT INTO usage VALUES (?, ?, 1) ON CONFLICT (period, kind) DO UPDATE SET n = n + 1`, period, k);
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`DELETE FROM usage WHERE period LIKE 'min:%' AND period != ?`, minute);
+      bump(minute, "requests");
+      bump(month, "requests");
+      if (kind === "write") bump(month, "writes");
+      if (kind === "recall") bump(month, "recalls");
+    });
+    return { ok: true };
+  }
+
+  /** This month's counts, the last twelve months, and the quotas in force (a missing key is no limit). */
+  async usage() {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const months = new Map<string, { month: string; requests: number; writes: number; recalls: number }>();
+    for (const r of sql.exec(`SELECT period, kind, n FROM usage WHERE period NOT LIKE 'min:%' ORDER BY period DESC`).toArray() as any[]) {
+      const m = months.get(r.period) ?? { month: r.period, requests: 0, writes: 0, recalls: 0 };
+      (m as any)[r.kind] = Number(r.n);
+      months.set(r.period, m);
+    }
+    const month = monthOf(Date.now());
+    return {
+      month,
+      usage: months.get(month) ?? { month, requests: 0, writes: 0, recalls: 0 },
+      months: [...months.values()].slice(0, 12),
+      quotas: this.quotaMap(),
+    };
+  }
+
+  /**
+   * Set some of the space's quotas (the operator's control plane, e.g. from a plan or a spend cap).
+   * Each value is a whole number above 0, or null or 0 to remove that limit. Keys left out stay.
+   */
+  async setQuotas(patch: Record<string, unknown>, actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    for (const k of Object.keys(patch)) if (!(QUOTA_KEYS as readonly string[]).includes(k)) throw new Error(`Unknown quota ${k}: use ${QUOTA_KEYS.join(", ")}`);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== null && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) throw new Error(`${k} must be a whole number, 0 or null for no limit`);
+    }
+    this.ctx.storage.transactionSync(() => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (!v) sql.exec(`DELETE FROM quotas WHERE k = ?`, k);
+        else sql.exec(`INSERT INTO quotas VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, k, v);
+      }
+    });
+    this.log(actor, "set_quotas", "", "ok", JSON.stringify(patch));
+    return this.usage();
   }
 
   async countOp() {

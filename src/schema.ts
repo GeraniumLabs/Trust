@@ -71,6 +71,16 @@ export const REGISTRY_MIGRATIONS: Migration[] = [
       if (!hasColumn(sql, "scopes", "prefix")) sql.exec(`ALTER TABLE scopes ADD COLUMN prefix TEXT`);
     },
   },
+  {
+    version: 3,
+    name: "usage and quotas (task #31)",
+    up(sql) {
+      // Metering: counts per period ("2026-12" for a calendar month in UTC, "min:<epoch minute>" for
+      // the current minute) and kind (requests, writes, recalls). Quotas: limits the operator set.
+      sql.exec(`CREATE TABLE IF NOT EXISTS usage (period TEXT, kind TEXT, n INTEGER, PRIMARY KEY (period, kind))`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS quotas (k TEXT PRIMARY KEY, v INTEGER)`);
+    },
+  },
 ];
 
 export const SCOPE_MIGRATIONS: Migration[] = [
