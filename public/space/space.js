@@ -209,7 +209,7 @@
     }
     // Arcs on the right: contradictions, supersessions, and pairs the judge wasn't sure about.
     const pairs = [];
-    for (const c of data.conflicts) pairs.push({ a: c.a, b: c.b, cls: "conflict", label: c.status === "open" ? "conflict" : c.resolution ?? "resolved" });
+    for (const c of data.conflicts) if (c.b) pairs.push({ a: c.a, b: c.b, cls: "conflict", label: c.status === "open" ? "conflict" : c.resolution ?? "resolved" });
     for (const e of data.entries) if (e.superseded_by) pairs.push({ a: e.superseded_by, b: e.id, cls: "supersedes", label: "replaces" });
     const seen = new Set();
     for (const e of data.entries) for (const u of e.unsure ?? []) {
@@ -259,7 +259,7 @@
     const history = data.events.filter((x) => x.entry === entryId || x.other === entryId).sort((a, b) => a.at - b.at);
     const link = (oid) => `<button class="rel" data-open="${esc(oid)}">${esc(data.byId.get(oid)?.title ?? oid)}</button>`;
     const related = [
-      ...data.conflicts.filter((c) => c.a === entryId || c.b === entryId).map((c) => `<li>${glyph("contested", "k-contested")} Contradicts ${link(c.a === entryId ? c.b : c.a)}${c.status === "open" ? ", waiting for a person to decide" : `, ${esc(c.resolution ?? "resolved")}`}</li>`),
+      ...data.conflicts.filter((c) => c.a === entryId || c.b === entryId).map((c) => `<li>${glyph("contested", "k-contested")} ${c.b ? `Contradicts ${link(c.a === entryId ? c.b : c.a)}` : `Flagged: ${esc(c.reason)}`}${c.status === "open" ? ", waiting for a person to decide" : `, ${esc(c.resolution ?? "resolved")}`}</li>`),
       ...(e.superseded_by ? [`<li>${glyph("superseded", "k-superseded")} Replaced by ${link(e.superseded_by)}</li>`] : []),
       ...data.entries.filter((x) => x.superseded_by === entryId).map((x) => `<li>${glyph("superseded", "k-superseded")} Replaces ${link(x.id)}</li>`),
       ...(e.unsure ?? []).map((u) => `<li>${glyph("unsure", "k-judge")} The judge wasn't sure how this relates to ${link(u.entry === entryId ? u.with : u.entry)} (${esc(u.first?.relation ?? "?")}, ${Math.round((u.first?.confidence ?? 0) * 100)}% sure)${u.status === "open" ? "; the agent was told and decides" : `; ${esc(u.decision ?? "decided")}`}</li>`),
@@ -351,7 +351,7 @@
         return `The judge found ${x.relation === "duplicate" ? "a duplicate of" : x.relation === "contradicts" ? "a contradiction between" : `${esc(x.relation)}:`} ${other} and ${what}${pct(x.confidence)}`;
       }
       case "unsure": return `The judge wasn't sure how ${t(x.entry, x.title)} relates to ${t(x.other, x.otherTitle)}${pct(x.confidence)}, so it told the agent${x.second ? ` and asked a second judge, who said ${esc(x.second.relation)}${pct(x.second.confidence)}` : ""}`;
-      case "conflict": return `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)} contradict each other${x.status === "open" ? "; a person decides" : `; ${esc(x.resolution ?? "resolved")}`}`;
+      case "conflict": return `${x.other ? `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)} contradict each other` : `${t(x.entry, x.title)} was flagged for review: ${esc(x.detail ?? "")}`}${x.status === "open" ? "; a person decides" : `; ${esc(x.resolution ?? "resolved")}`}`;
       case "status": {
         if (x.status === "active") return `${t(x.entry, x.title)} was updated${x.detail ? `: ${esc(x.detail)}` : ""}`;
         const sc = /^source changed: (.*) is now (\w+)/.exec(x.detail ?? "");

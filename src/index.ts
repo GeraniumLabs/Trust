@@ -648,7 +648,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           if (!auth.ok) return fail(auth.reason!, 403);
           body.scope ??= agent!.scope;
           try {
-            const out = await scopeStub(body.scope).relate(body.entry, body.other, body.relation, auth.session.agent, body.note ?? "");
+            const out = await scopeStub(body.scope).relate(body.entry, body.other, body.relation, auth.session.agent, body.note ?? "", auth.session.id);
             await reg.logEvent(auth.session.agent, "relate", body.scope, body.entry, `${body.relation} ${body.other}: ${out.action}`);
             return json(out);
           } catch (err) {
@@ -662,7 +662,9 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           const auth = await reg.authorize(agent!.id, body.scope ?? agent!.scope, "write");
           if (!auth.ok) return fail(auth.reason!, 403);
           body.scope ??= agent!.scope;
-          return json({ retracted: await scopeStub(body.scope).retract(body.entry, auth.session.agent, body.reason ?? "retracted") });
+          // Its own session's memory is retracted; anyone else's is flagged for an admin (task #13).
+          if (typeof body.entry !== "string" || !(await scopeStub(body.scope).getEntry(body.entry))) return fail("Unknown entry", 404);
+          return json(await scopeStub(body.scope).retract(body.entry, auth.session.agent, body.reason ?? "retracted", auth.session.id));
         }
 
         case "source-changed": {

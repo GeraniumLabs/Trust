@@ -236,7 +236,11 @@ export class Scope extends DurableObject<ScopeEnv> {
   // The agent's decision on a pair, usually one the judge was unsure about. Applied with the same
   // rules as a confident judge: a contradiction opens a review, a supersede respects trust tiers,
   // a duplicate folds the newer memory into the older one as corroboration.
-  async relate(entry: string, other: string, relation: Relation, agent: string, note: string) {
+  // `session` is the acting agent's session. An agent changes the status of only its own session's
+  // memories directly; for anyone else's, duplicate and supersedes are flagged for review instead
+  // (decided by Jonathan, task #13): a conflict opens, only that memory goes to contested, and an
+  // admin settles it through conflicts/:id. contradicts already opens a conflict for both.
+  async relate(entry: string, other: string, relation: Relation, agent: string, note: string, session?: string) {
     this.init();
     if (!RELATIONS.includes(relation)) throw new Error(`relation must be one of ${RELATIONS.join(", ")}`);
     if (entry === other) throw new Error("a memory can't relate to itself");
@@ -245,10 +249,19 @@ export class Scope extends DurableObject<ScopeEnv> {
     if (!a || !b) throw new Error("both memories must exist in this scope");
     const by = `agent:${agent}`;
     const why = `${agent} judged ${relation}${note ? `: ${note}` : ""}`;
+    const own = (e: Entry) => !session || e.origin.session === session;
     let action = "logged";
     if (relation === "contradicts") {
       this.openConflict(other, entry, why);
       action = "conflict";
+    } else if (relation === "supersedes" && !own(b)) {
+      // Retiring another agent's memory: flag it, don't retire it.
+      this.openConflict(other, entry, `${agent} asks to retire this memory, which another session wrote, as superseded by ${entry} (${why})`, [other]);
+      action = "flagged";
+    } else if (relation === "duplicate" && !own(a)) {
+      // Merging away another agent's memory would retract it: flag it instead.
+      this.openConflict(entry, other, `${agent} asks to retract this memory, which another session wrote, as a duplicate of ${other} (${why})`, [entry]);
+      action = "flagged";
     } else if (relation === "supersedes") {
       if (TRUST_RANK[a.trust] >= TRUST_RANK[b.trust]) {
         this.setStatus([other], "superseded", by, `superseded by ${entry} (${why})`);
@@ -536,10 +549,12 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // ---------- conflicts ----------
   // Opened by the judge on a write: both entries become contested and wait for review.
-  private openConflict(a: string, b: string, reason: string) {
+  // A conflict between a and b (b is null for a request about one memory). `contest` says which
+  // memories go to contested: both by default; a flag for review contests only the one it's about.
+  private openConflict(a: string, b: string | null, reason: string, contest: string[] = b ? [a, b] : [a]) {
     const cid = `x-${this.next("conflict")}`;
     this.ctx.storage.sql.exec(`INSERT INTO conflicts VALUES (?, ?, ?, ?, 'open', NULL, NULL, ?)`, cid, a, b, reason, Date.now());
-    this.setStatus([a, b], "contested", "conflict-check", `conflict ${cid}: ${reason}`);
+    this.setStatus(contest, "contested", "conflict-check", `conflict ${cid}: ${reason}`);
     return cid;
   }
 
@@ -549,10 +564,16 @@ export class Scope extends DurableObject<ScopeEnv> {
     const c = sql.exec(`SELECT * FROM conflicts WHERE id = ?`, cid).toArray()[0] as any;
     if (!c) throw new Error("Unknown conflict");
     if (c.status !== "open") throw new Error("Conflict already resolved");
-    const keep = decision === "keep_a" ? [c.a] : decision === "keep_b" ? [c.b] : decision === "keep_both" ? [c.a, c.b] : [];
-    const drop = [c.a, c.b].filter((x) => !keep.includes(x));
+    // A request about one memory (b is null): keep_a or keep_both keeps it, retract_both retracts it.
+    if (!c.b && decision === "keep_b") throw new Error("This conflict is about one memory: keep_a keeps it, retract_both retracts it.");
+    const pair = [c.a, c.b].filter(Boolean) as string[];
+    const keep = decision === "keep_a" ? [c.a] : decision === "keep_b" ? [c.b] : decision === "keep_both" ? pair : [];
+    const drop = pair.filter((x) => !keep.includes(x));
     const why = `conflict ${cid} resolved by ${reviewer}: ${decision}${note ? ` (${note})` : ""}`;
-    this.setStatus(keep, "active", reviewer, why);
+    // Kept memories that the conflict contested go back to active; one it didn't contest (the other
+    // side of a flag for review) keeps whatever status it has.
+    const contested = keep.filter((x) => (this.ctx.storage.sql.exec(`SELECT status FROM entries WHERE id = ?`, x).toArray()[0] as any)?.status === "contested");
+    this.setStatus(contested, "active", reviewer, why);
     this.setStatus(drop, "retracted", reviewer, why);
     sql.exec(`UPDATE conflicts SET status = 'resolved', resolution = ?, reviewer = ? WHERE id = ?`, decision, reviewer, cid);
     await this.signPending();
@@ -711,11 +732,22 @@ export class Scope extends DurableObject<ScopeEnv> {
     return changed;
   }
 
-  async retract(id: string, actor: string, reason: string) {
+  // An agent retracts its own session's memories directly. Asking to retract another session's
+  // memory opens a conflict on it alone (it goes to contested, stays recallable and ranked lower)
+  // for an admin to settle: keep_a keeps it, retract_both retracts it. Without `session` (no agent
+  // behind the call) it retracts directly.
+  async retract(id: string, actor: string, reason: string, session?: string) {
     this.init();
+    const e = this.get(id);
+    if (!e) throw new Error("Unknown entry");
+    if (session && e.origin.session !== session) {
+      const conflict = this.openConflict(id, null, `${actor} asks to retract this memory, which another session wrote: ${reason}`, [id]);
+      await this.signPending();
+      return { retracted: [] as string[], flagged: { entry: id, conflict } };
+    }
     const changed = this.setStatus([id], "retracted", actor, reason);
     await this.signPending();
-    return changed;
+    return { retracted: changed };
   }
 
   // Everything derived from these entries, transitively.

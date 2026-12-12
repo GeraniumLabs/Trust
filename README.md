@@ -135,7 +135,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | POST | `reviews/:id` | admin | Approve or reject a promotion |
 | POST | `walls` | admin | Wall a supervisor off a scope. Pauses their live sessions |
 | POST | `changes` | admin | Record a merged change for a session |
-| POST | `retract` | agent | Retract a memory with a reason (stays in history) |
+| POST | `retract` | agent | Retract a memory its own session wrote, with a reason (stays in history). Asking to retract another session's memory opens a conflict on it instead (`flagged`): it goes to contested until an admin decides with `keep_a` or `retract_both` |
 | POST | `source-changed` | admin | A cited source moved to a new version: flag what it taught as stale, transitively |
 | POST | `reverify` | admin | Clear a stale flag after checking the memory against the new source version |
 | GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts (paged list, `?after=&limit=`), or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
@@ -143,7 +143,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | GET | `export/:scope?after=&limit=` | admin | The scope as an OKF-style bundle, up to 500 memories a page (default 500), oldest first: one Markdown file per memory, plus `log.md` and `index.md` for that page. `next` is the cursor for `after`, `null` on the last page |
 | GET | `export?format=json` | admin | The space part of the JSON provenance export: scopes, agent sessions and recorded changes |
 | GET | `export/:scope?format=json&after=&limit=` | admin | One page (up to 500, default 200) of a scope's memories, oldest first: each with every version, sources, parents and every recall of it. `next` is the cursor for `after`, `null` on the last page |
-| POST | `relate` | agent | The agent's decision on two memories: `{ session, scope, entry, other, relation, note }` |
+| POST | `relate` | agent | The agent's decision on two memories: `{ session, scope, entry, other, relation, note }`. `duplicate` (which retracts `entry`) and `supersedes` (which retires `other`) apply directly only when that memory is the agent's own session's; otherwise it is flagged for review (`action: "flagged"`, a conflict on that memory) |
 | GET | `judge-config` | admin | The judge in use and the bars it must clear |
 | GET | `relations/:scope?after=&limit=` | admin | Every judgment made on writes: relation, confidence, judge, and what Trust did (paged list, below) |
 | POST | `judge` | admin | Judge `{ newer, older[] }` without storing anything (used by `eval/`) |
