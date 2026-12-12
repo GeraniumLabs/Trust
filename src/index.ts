@@ -391,14 +391,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       const reg = env.REGISTRY.get(env.REGISTRY.idFromName(demo)) as unknown as Registry;
       if (!(await reg.exists())) return fail("This demo has expired. Start a new one.", 410);
       if (!methodAllowed(req.method, action)) return fail("Method not allowed", 405);
-      await reg.countOp();
       const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
-      // Retention: a space with a policy is pruned at most once a day, on a write (growth comes from
-      // writes, and reads stay one call cheaper). Without a policy this never prunes anything.
-      if (req.method === "POST" && action === "remember") {
-        const policy = await reg.claimPrune();
-        if (policy) await pruneSpace(env, demo, reg, policy, "retention");
-      }
 
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
@@ -407,6 +400,18 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // A space's owner, signed in, may read it in the browser (GET of OWNER_READS only) without pasting its admin key.
       const ownerReading = !caller && req.method === "GET" && OWNER_READS.has(action ?? "") && !!user && (await reg.owner().catch(() => null))?.id === user.id;
       const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, via, action));
+      // Only a request that got past authentication counts against the demo's op cap (and may trigger
+      // a prune): anyone who merely knows a space id must not be able to use up its operations.
+      // Everything below needs one of these, so an unauthenticated request ends in a 401 uncounted.
+      if (caller || isAdmin) {
+        await reg.countOp();
+        // Retention: a space with a policy is pruned at most once a day, on a write (growth comes from
+        // writes, and reads stay one call cheaper). Without a policy this never prunes anything.
+        if (req.method === "POST" && action === "remember") {
+          const policy = await reg.claimPrune();
+          if (policy) await pruneSpace(env, demo, reg, policy, "retention");
+        }
+      }
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
       const needAgent = () => {
