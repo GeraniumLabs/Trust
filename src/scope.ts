@@ -621,6 +621,11 @@ export class Scope extends DurableObject<ScopeEnv> {
   async reverify(id: string, actor: string, sources: SourceRef[] = []) {
     this.init();
     const sql = this.ctx.storage.sql;
+    // The Worker checks this first and answers 404 or 409; this guard keeps any other caller from
+    // bringing back a quarantined, retracted or superseded memory, or touching an unknown id.
+    const current = this.get(id);
+    if (!current) throw new Error("Unknown entry");
+    if (current.status !== "stale") throw new Error(`Only a stale memory can be re-verified; this one is ${current.status}.`);
     for (const s of sources) {
       const sid = `${s.uri}@${s.hash ?? "unhashed"}`;
       sql.exec(`INSERT OR IGNORE INTO sources VALUES (?, ?, ?, ?)`, sid, s.uri, s.hash ?? null, s.kind ?? "file");
