@@ -9,7 +9,6 @@ import { migrate, SCOPE_MIGRATIONS } from "./schema";
 import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
-const TTL_MS = 60 * 60 * 1000;
 const TRUST_WEIGHT: Record<TrustTier, number> = { reviewed: 3, sourced: 2, unverified: 1 };
 // Flagged entries are still recalled, but ranked below clean ones and labeled.
 const STATUS_PENALTY: Record<string, number> = { active: 0, contested: 1.5, stale: 1.5, superseded: 2.5 };
@@ -76,19 +75,6 @@ export class Scope extends DurableObject<ScopeEnv> {
     const n = row ? Number(row.v) + 1 : 1;
     sql.exec(`INSERT OR REPLACE INTO meta VALUES (?, ?)`, key, String(n));
     return n;
-  }
-
-  // Demo scopes delete themselves an hour after their first write; persistent ones never do.
-  private async touchTtl() {
-    this.init();
-    const persistent = (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = 'persistent'`).toArray()[0] as any)?.v === "1";
-    if (!persistent && (await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + TTL_MS);
-  }
-
-  async setPersistent() {
-    this.init();
-    this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO meta VALUES ('persistent', '1')`);
-    await this.ctx.storage.deleteAlarm();
   }
 
   async destroy() {
@@ -218,7 +204,6 @@ export class Scope extends DurableObject<ScopeEnv> {
     this.recordRelations(id, pairs, actions);
     const notes = await this.noteUnsure(id, input, pairs.filter((p) => !actions.has(p.c.id)));
     await this.signPending();
-    await this.touchTtl();
     return { ...this.get(id)!, unsure: notes };
   }
 
@@ -282,7 +267,6 @@ export class Scope extends DurableObject<ScopeEnv> {
     sql.exec(`INSERT INTO relations (a, b, relation, confidence, judge, fallback, ms, action, at) VALUES (?, ?, ?, 1, ?, NULL, 0, ?, ?)`, entry, other, relation, by, action, Date.now());
     sql.exec(`UPDATE unsure SET status = 'decided', decided_by = ?, decision = ? WHERE status = 'open' AND ((entry = ? AND other = ?) OR (entry = ? AND other = ?))`, by, relation, entry, other, other, entry);
     await this.signPending();
-    await this.touchTtl();
     return { action, entry: this.get(entry), other: this.get(other) };
   }
 
@@ -374,7 +358,6 @@ export class Scope extends DurableObject<ScopeEnv> {
         `corroborated by ${o.agent} (${o.session}, step ${o.step ?? 0}): "${input.title}" (${j.judge}, ${j.confidence.toFixed(2)})`, now);
     });
     await this.resign(id);
-    await this.touchTtl();
     return this.get(id)!;
   }
 
@@ -621,6 +604,11 @@ export class Scope extends DurableObject<ScopeEnv> {
   async reverify(id: string, actor: string, sources: SourceRef[] = []) {
     this.init();
     const sql = this.ctx.storage.sql;
+    // The Worker checks this first and answers 404 or 409; this guard keeps any other caller from
+    // bringing back a quarantined, retracted or superseded memory, or touching an unknown id.
+    const current = this.get(id);
+    if (!current) throw new Error("Unknown entry");
+    if (current.status !== "stale") throw new Error(`Only a stale memory can be re-verified; this one is ${current.status}.`);
     for (const s of sources) {
       const sid = `${s.uri}@${s.hash ?? "unhashed"}`;
       sql.exec(`INSERT OR IGNORE INTO sources VALUES (?, ?, ?, ?)`, sid, s.uri, s.hash ?? null, s.kind ?? "file");
@@ -1013,7 +1001,6 @@ export class Scope extends DurableObject<ScopeEnv> {
       `INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)`,
       id, fromRef, title, original, proposed, JSON.stringify(removed), Date.now(),
     );
-    await this.touchTtl();
     return this.ctx.storage.sql.exec(`SELECT * FROM reviews WHERE id = ?`, id).one();
   }
 
@@ -1047,6 +1034,9 @@ export class Scope extends DurableObject<ScopeEnv> {
     return this.byTime("reviews", after, limit);
   }
 
+  // A scope never expires on its own: whether it belongs to a demo is the Registry's to know, and a
+  // demo's Registry deletes its scopes when the demo's hour is up (Registry.alarm). Scopes of demos
+  // made before that armed their own alarm on first write, and this still honours one already set.
   async alarm() {
     await this.ctx.storage.deleteAll();
   }

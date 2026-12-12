@@ -140,6 +140,20 @@ const OPERATOR: Via = { operator: true };
  * send it, and it changes nothing for them.
  */
 const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "usage", "retention", "export"]);
+
+/**
+ * The per-space actions a GET may reach. Everything else changes something and needs POST (or
+ * DELETE, for the space itself), so a link or an <img> on another site can never run it, even
+ * though the owner's SameSite=Lax sign-in cookie rides along on top-level GETs.
+ */
+const GET_ACTIONS = new Set([...INTERNAL_READS, "verify", "reviews", "relations", "judge-config", "signing-key"]);
+function methodAllowed(method: string, action: string | undefined) {
+  if (method === "GET") return GET_ACTIONS.has(action ?? "");
+  if (method === "DELETE") return !action;
+  return method === "POST" && !!action;
+}
+/** What a signed-in owner may read with the cookie alone, without the admin key: the space page's reads. */
+const OWNER_READS = INTERNAL_READS;
 function internalRead(req: Request, via: Via, action: string | undefined) {
   return via.operator && req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && INTERNAL_READS.has(action ?? "");
 }
@@ -256,7 +270,6 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const name = body.name ? String(body.name).slice(0, 120) : undefined;
         const { adminToken } = await reg.setup(defs, { persistent: true, name, owner: user ?? undefined });
-        for (const d of defs) await (env.SCOPE.get(env.SCOPE.idFromName(`${id}:${d.id}`)) as unknown as Scope).setPersistent();
         if (user) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${user.id}`)) as unknown as Registry).own(id, name ?? "");
         return json({ space: id, persistent: true, scopes: defs, adminToken });
       }
@@ -377,14 +390,15 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // Casts: the generated RPC stub types exceed TS's depth limit for these return shapes.
       const reg = env.REGISTRY.get(env.REGISTRY.idFromName(demo)) as unknown as Registry;
       if (!(await reg.exists())) return fail("This demo has expired. Start a new one.", 410);
+      if (!methodAllowed(req.method, action)) return fail("Method not allowed", 405);
       const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
 
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
       // is accepted only as a cross-check against the token.
       const caller = await reg.authenticate(bearer(req));
-      // A space's owner, signed in, may read it in the browser (GET only) without pasting its admin key.
-      const ownerReading = !caller && req.method === "GET" && !!user && (await reg.owner().catch(() => null))?.id === user.id;
+      // A space's owner, signed in, may read it in the browser (GET of OWNER_READS only) without pasting its admin key.
+      const ownerReading = !caller && req.method === "GET" && OWNER_READS.has(action ?? "") && !!user && (await reg.owner().catch(() => null))?.id === user.id;
       const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, via, action));
       // Only a request that got past authentication counts against the demo's op cap (and may trigger
       // a prune): anyone who merely knows a space id must not be able to use up its operations.
@@ -437,9 +451,12 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         if (req.method === "DELETE") {
           if (body.confirm !== demo && url.searchParams.get("confirm") !== demo) return fail(`Deleting a space can't be undone. Repeat its id as confirm=${demo}.`, 400);
           const owner = await reg.owner();
-          const ids = await reg.destroy();
-          if (owner) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${owner.id}`)) as unknown as Registry).disown(demo);
+          // Scopes first, then the registry: if this fails partway, the space still exists and the
+          // delete can be repeated, instead of leaving scope data that nothing can reach.
+          const ids = spaceScopes.map((d) => d.id);
           for (const sid of ids) await scopeStub(sid).destroy();
+          await reg.destroy();
+          if (owner) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${owner.id}`)) as unknown as Registry).disown(demo);
           return json({ deleted: demo, scopes: ids });
         }
         return fail("Not found", 404);
@@ -471,7 +488,6 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           const def = validScope(body);
           if (def.kind === "precedent" && precedent) return fail("this space already has a precedent scope", 400);
           await reg.addScope(def);
-          if ((await reg.info()).persistent) await scopeStub(def.id).setPersistent();
           return json(def);
         }
 
@@ -668,6 +684,11 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         case "reverify": {
           { const denied = needAdmin(); if (denied) return denied; }
           { const bad = requireScope(body.scope); if (bad) return bad; }
+          // Only a stale memory can be re-verified: quarantined, retracted, superseded or contested
+          // ones have their own way back (rollback, conflicts), and an active one needs nothing.
+          const entry = typeof body.entry === "string" ? await scopeStub(body.scope).getEntry(body.entry) : null;
+          if (!entry) return fail("Unknown entry", 404);
+          if (entry.status !== "stale") return fail(`Only a stale memory can be re-verified; this one is ${entry.status}.`, 409);
           return json(await scopeStub(body.scope).reverify(body.entry, body.reviewer ?? "reviewer", body.sources ?? []));
         }
 
