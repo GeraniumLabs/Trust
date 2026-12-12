@@ -73,6 +73,8 @@ export class Registry extends DurableObject<RegistryEnv> {
     for (const s of scopes) this.insertScope(s);
     sql.exec(`INSERT OR REPLACE INTO meta VALUES ('created_at', ?)`, String(Date.now()));
     sql.exec(`INSERT OR REPLACE INTO meta VALUES ('persistent', ?)`, opts.persistent ? "1" : "0");
+    // Kept so the demo's expiry alarm can find its scopes (an alarm may not see the name it was reached by).
+    if (this.space) sql.exec(`INSERT OR REPLACE INTO meta VALUES ('space', ?)`, this.space);
     if (opts.name) sql.exec(`INSERT OR REPLACE INTO meta VALUES ('name', ?)`, opts.name);
     if (opts.owner) {
       sql.exec(`INSERT OR REPLACE INTO meta VALUES ('owner_id', ?)`, opts.owner.id);
@@ -276,8 +278,9 @@ export class Registry extends DurableObject<RegistryEnv> {
     return { name: meta("name"), persistent: meta("persistent") === "1", created_at: Number(meta("created_at")), scopes: await this.scopes() };
   }
 
-  // Deletes the space's registry (sessions, tokens, walls, audit). Returns its scope ids so the
-  // caller can delete each scope's store too.
+  // Deletes the space's registry (sessions, tokens, walls, audit). The caller deletes each scope's
+  // store first (see DELETE /api/spaces/:id), so a failure partway leaves the registry, and with it
+  // a way to retry, rather than scope data nothing can reach. Returns the scope ids it had.
   async destroy() {
     this.init();
     const ids = (await this.scopes()).map((s) => s.id);
@@ -567,7 +570,16 @@ export class Registry extends DurableObject<RegistryEnv> {
     this.ctx.storage.sql.exec(`INSERT INTO audit (at, actor, action, scope, outcome, detail) VALUES (?, ?, ?, ?, ?, ?)`, Date.now(), actor, action, scope, outcome, detail);
   }
 
+  // A demo's hour is up: delete its scopes first, then the registry. Scopes no longer expire on
+  // their own (a persistent space's scope must never), so the registry is what removes a demo's
+  // memory. If a scope can't be deleted the alarm throws and is retried, with the registry intact.
   async alarm() {
+    this.init();
+    const space = (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = 'space'`).toArray()[0] as any)?.v ?? this.space;
+    if (space) {
+      for (const s of await this.scopes()) await (this.env.SCOPE.get(this.env.SCOPE.idFromName(`${space}:${s.id}`)) as any).destroy();
+    }
     await this.ctx.storage.deleteAll();
+    this.ready = false;
   }
 }
