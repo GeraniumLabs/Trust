@@ -361,13 +361,17 @@ export class Scope extends DurableObject<ScopeEnv> {
     const sources = input.sources ?? [];
     const newTrust = TRUST_RANK[trust] > TRUST_RANK[e.trust] ? trust : e.trust;
     this.ctx.storage.transactionSync(() => {
+      // The sources this write links that the entry didn't have yet: a rollback of this session
+      // unlinks exactly these (unless another standing corroboration cites them too).
+      const added: string[] = [];
       for (const s of sources) {
         const sid = `${s.uri}@${s.hash ?? "unhashed"}`;
         sql.exec(`INSERT OR IGNORE INTO sources VALUES (?, ?, ?, ?)`, sid, s.uri, s.hash ?? null, s.kind ?? "file");
+        if (!sql.exec(`SELECT 1 FROM entry_sources WHERE entry = ? AND source = ?`, id, sid).toArray().length) added.push(sid);
         sql.exec(`INSERT OR IGNORE INTO entry_sources VALUES (?, ?)`, id, sid);
       }
-      sql.exec(`INSERT INTO corroborations (entry, agent, session, supervisor, step, sources, judge, confidence, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, o.agent, o.session, o.supervisor, o.step ?? 0, JSON.stringify(sources), j.judge, j.confidence, now);
+      sql.exec(`INSERT INTO corroborations (entry, agent, session, supervisor, step, sources, judge, confidence, at, trust, added_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, o.agent, o.session, o.supervisor, o.step ?? 0, JSON.stringify(sources), j.judge, j.confidence, now, trust, JSON.stringify(added));
       const v = e.version + 1;
       sql.exec(`UPDATE entries SET version = ?, trust = ?, updated_at = ? WHERE id = ?`, v, newTrust, now, id);
       sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, e.status, e.body, o.agent,
@@ -780,8 +784,54 @@ export class Scope extends DurableObject<ScopeEnv> {
     const written = this.ctx.storage.sql.exec(`SELECT id FROM entries WHERE origin_session = ?`, session).toArray().map((r: any) => r.id as string);
     const affected = this.descendants(written);
     const changed = this.setStatus(affected, "quarantined", actor, `session rolled back: ${session}`);
+    const withdrawn = this.withdrawCorroborations(session, actor);
     await this.signPending();
-    return { session, written, affected, quarantined: changed, recalledBy: this.sessionsThatRecalled(affected) };
+    return { session, written, affected, quarantined: changed, withdrawn, recalledBy: this.sessionsThatRecalled(affected) };
+  }
+
+  /**
+   * A rolled-back session's corroborations stop counting: each is marked withdrawn (kept for the
+   * record), the sources it added are unlinked unless a standing corroboration also cites them, and
+   * the entry's trust is worked out again from what is left. Each touched entry gets a version and
+   * is re-signed. `reviewed` stays: only a person's review grants it, never a corroboration.
+   * Corroborations recorded before added sources were tracked keep their sources (it can't be told
+   * which were the original write's); they still stop counting toward trust.
+   */
+  private withdrawCorroborations(session: string, actor: string) {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec(`SELECT * FROM corroborations WHERE session = ? AND withdrawn_at IS NULL`, session).toArray() as any[];
+    const now = Date.now();
+    const out: { entry: string; trust: { from: string; to: string }; unlinked: string[] }[] = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const n of [...new Set(rows.map((r) => r.n as number))]) sql.exec(`UPDATE corroborations SET withdrawn_at = ?, withdrawn_by = ? WHERE n = ?`, now, actor, n);
+      for (const entry of [...new Set(rows.map((r) => r.entry as string))]) {
+        const e = sql.exec(`SELECT version, status, body, trust FROM entries WHERE id = ?`, entry).toArray()[0] as any;
+        if (!e) continue;
+        const standing = sql.exec(`SELECT sources, trust FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL`, entry).toArray() as any[];
+        const stillCited = new Set(standing.flatMap((c) => (JSON.parse(c.sources) as SourceRef[]).map((x) => `${x.uri}@${x.hash ?? "unhashed"}`)));
+        const unlinked: string[] = [];
+        for (const r of rows.filter((x) => x.entry === entry && x.added_sources)) {
+          for (const sid of JSON.parse(r.added_sources) as string[]) {
+            if (stillCited.has(sid) || unlinked.includes(sid)) continue;
+            sql.exec(`DELETE FROM entry_sources WHERE entry = ? AND source = ?`, entry, sid);
+            unlinked.push(sid);
+          }
+        }
+        let trust: TrustTier = e.trust;
+        if (trust !== "reviewed") {
+          const hasSources = sql.exec(`SELECT 1 FROM entry_sources WHERE entry = ? LIMIT 1`, entry).toArray().length > 0;
+          const hasParents = sql.exec(`SELECT 1 FROM entry_parents WHERE entry = ? LIMIT 1`, entry).toArray().length > 0;
+          trust = hasSources || hasParents || standing.some((c) => c.trust === "sourced" || c.trust === "reviewed") ? "sourced" : "unverified";
+        }
+        const v = Number(e.version) + 1;
+        sql.exec(`UPDATE entries SET trust = ?, version = ?, updated_at = ? WHERE id = ?`, trust, v, now, entry);
+        sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, entry, v, e.status, e.body, actor,
+          `corroboration by ${session} withdrawn: session rolled back${unlinked.length ? `; unlinked ${unlinked.join(", ")}` : ""}${trust !== e.trust ? `; trust ${e.trust} -> ${trust}` : ""}`, now);
+        this.unsigned.add(entry);
+        out.push({ entry, trust: { from: e.trust, to: trust }, unlinked });
+      }
+    });
+    return out;
   }
 
   // ---------- reads ----------
@@ -814,7 +864,8 @@ export class Scope extends DurableObject<ScopeEnv> {
         const c = sql.exec(`SELECT * FROM conflicts WHERE status = 'open' AND (a = ? OR b = ?)`, id, id).toArray()[0] as any;
         return c ? { id: c.id, with: c.a === id ? c.b : c.a, reason: c.reason } : null;
       })(),
-      corroborations: (sql.exec(`SELECT * FROM corroborations WHERE entry = ? ORDER BY n`, id).toArray() as any[]).map(
+      // Withdrawn corroborations (their session was rolled back) no longer count and aren't shown here.
+      corroborations: (sql.exec(`SELECT * FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL ORDER BY n`, id).toArray() as any[]).map(
         (c): Corroboration => ({ agent: c.agent, session: c.session, supervisor: c.supervisor, step: c.step, sources: JSON.parse(c.sources), judge: c.judge, confidence: c.confidence, at: c.at }),
       ),
       unsure: this.unsureFor(id),

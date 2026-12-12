@@ -51,6 +51,17 @@ await test("a new Registry and a new Scope get every table and the latest versio
   assert.equal(S.migrate(scope, S.SCOPE_MIGRATIONS), S.SCOPE_MIGRATIONS.length);
   for (const t of ["entries", "entry_versions", "sources", "receipts", "relations", "tombstones"]) assert.ok(tables(scope).includes(t), t);
   assert.equal(version(scope), S.SCOPE_MIGRATIONS.length);
+  for (const c of ["trust", "added_sources", "withdrawn_at", "withdrawn_by"]) assert.ok(columns(scope, "corroborations").includes(c), c);
+});
+
+await test("a Scope at version 1 gets the corroboration columns, its rows kept", async () => {
+  const st = storage();
+  S.migrate(st, S.SCOPE_MIGRATIONS.slice(0, 1));
+  st.db.exec(`INSERT INTO corroborations (entry, agent, session, sources, at) VALUES ('m-1', 'a', 's-1', '[]', 1)`);
+  S.migrate(st, S.SCOPE_MIGRATIONS);
+  assert.equal(version(st), S.SCOPE_MIGRATIONS.length);
+  const row = st.db.prepare(`SELECT entry, trust, added_sources, withdrawn_at FROM corroborations`).get();
+  assert.deepEqual({ ...row }, { entry: "m-1", trust: null, added_sources: null, withdrawn_at: null });
 });
 
 await test("a Registry from before versioning (no version, no prefix column) is migrated in place", async () => {
@@ -78,15 +89,16 @@ await test("running again changes nothing", async () => {
 await test("a failed migration rolls back and leaves the version where it was", async () => {
   const st = storage();
   S.migrate(st, S.SCOPE_MIGRATIONS);
-  const bad = [...S.SCOPE_MIGRATIONS, { version: 2, name: "half", up: (sql) => { sql.exec(`CREATE TABLE half (x)`); throw new Error("boom"); } }];
+  const n = S.SCOPE_MIGRATIONS.length;
+  const bad = [...S.SCOPE_MIGRATIONS, { version: n + 1, name: "half", up: (sql) => { sql.exec(`CREATE TABLE half (x)`); throw new Error("boom"); } }];
   assert.throws(() => S.migrate(st, bad), /boom/);
-  assert.equal(version(st), 1);
+  assert.equal(version(st), n);
   assert.ok(!tables(st).includes("half"), "nothing of it stays");
 });
 
 await test("data from a newer deploy, or a misnumbered list, is refused", async () => {
   const st = storage();
-  S.migrate(st, [...S.SCOPE_MIGRATIONS, { version: 2, name: "next", up: () => {} }]);
+  S.migrate(st, [...S.SCOPE_MIGRATIONS, { version: S.SCOPE_MIGRATIONS.length + 1, name: "next", up: () => {} }]);
   assert.throws(() => S.migrate(st, S.SCOPE_MIGRATIONS), /newer than this code knows/);
   assert.throws(() => S.migrate(storage(), [{ version: 2, name: "skip", up: () => {} }]), /numbered 1, 2, 3/);
 });

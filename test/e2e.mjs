@@ -371,6 +371,40 @@ await test("a duplicate write becomes corroboration on the existing entry", asyn
   assert.match(h.at(-1).note, /corroborated by codex/);
 });
 
+await test("rolling back a session withdraws its corroborations and the trust they gave", async () => {
+  // A demo of its own, so the shared demo's sessions and entries are untouched.
+  const d = (await api("POST", "/demo")).data;
+  const at = (p) => `/demo/${d.demo}${p}`;
+  const start = async (agent) => (await api("POST", at("/sessions"), { scope: "contoso", agent, supervisor: "Casey" }, d.adminToken)).data;
+  const a = await start("writer"), b = await start("echo"), c = await start("third");
+  const memo = { title: "Contoso pays net 45", body: "Contoso pays its invoices net 45 days from receipt." };
+  const orig = (await api("POST", at("/remember"), memo, a.token)).data;
+  assert.equal(orig.trust, "unverified", "no sources");
+  const dup = (await api("POST", at("/remember"), { ...memo, sources: [{ uri: "contoso/contract.pdf", hash: "k1", kind: "doc" }] }, b.token)).data;
+  assert.equal(dup.id, orig.id, "folded in as corroboration");
+  assert.equal(dup.trust, "sourced", "the corroboration's source raised its trust");
+  const rb = (await api("POST", at("/rollback"), { scope: "contoso", session: b.id }, d.adminToken)).data;
+  assert.deepEqual(rb.withdrawn.map((w) => w.entry), [orig.id]);
+  const why = async () => (await api("GET", at(`/why/contoso/${orig.id}`), undefined, d.adminToken)).data.entry;
+  let e = await why();
+  assert.equal(e.status, "active", "someone else's memory isn't quarantined");
+  assert.equal(e.trust, "unverified", "trust recomputed without the withdrawn corroboration");
+  assert.equal(e.sources.length, 0, "the source it added is unlinked");
+  assert.equal((e.corroborations ?? []).length, 0, "the withdrawn corroboration no longer counts");
+  assert.equal((await api("GET", at(`/verify/contoso/${orig.id}`), undefined, d.adminToken)).data.valid, true, "re-signed");
+  const h = (await api("GET", at(`/history/contoso/${orig.id}`), undefined, d.adminToken)).data;
+  assert.match(h.at(-1).note, /withdrawn: session rolled back.*trust sourced -> unverified/);
+  // A standing corroboration that cites the same source keeps it, and the trust.
+  const d2 = await start("echo-2");
+  await api("POST", at("/remember"), { ...memo, sources: [{ uri: "contoso/contract.pdf", hash: "k1", kind: "doc" }] }, d2.token); // adds the source
+  await api("POST", at("/remember"), { ...memo, sources: [{ uri: "contoso/contract.pdf", hash: "k1", kind: "doc" }] }, c.token); // cites it too
+  await api("POST", at("/rollback"), { scope: "contoso", session: d2.id }, d.adminToken);
+  e = await why();
+  assert.equal(e.trust, "sourced");
+  assert.equal(e.sources.length, 1);
+  assert.deepEqual(e.corroborations.map((x) => x.session), [c.id]);
+});
+
 await test("a write that adds a figure is kept, not merged", async () => {
   const r = (await remember(j2, "contoso", { title: "Contoso invoices use EUR", body: "Contoso invoices are issued in EUR from the Dublin entity, net 45.", sources: [{ uri: "contoso/billing/config.ts", hash: "aa11" }], step: 4 })).data;
   assert.ok(!r.deduped);

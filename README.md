@@ -129,7 +129,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | GET | `impact/:scope/:id` | either | Derived memories, recalling sessions, changes merged after the recall |
 | GET | `history/:scope/:id` | either | Every version of a memory |
 | POST | `remove-source` | admin | Quarantine everything a source taught, transitively |
-| POST | `rollback` | admin | Quarantine everything a session wrote |
+| POST | `rollback` | admin | Quarantine everything a session wrote, and withdraw its corroborations of other memories (their sources unlinked, trust worked out again, re-signed) |
 | POST | `promote` | admin | De-identify a memory and open a review |
 | GET | `reviews?after=&limit=` | admin | Promotion reviews, oldest first, a page at a time (paged list, below) |
 | POST | `reviews/:id` | admin | Approve or reject a promotion |

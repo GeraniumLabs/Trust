@@ -120,4 +120,16 @@ export const SCOPE_MIGRATIONS: Migration[] = [
       sql.exec(`CREATE INDEX IF NOT EXISTS entries_session ON entries (origin_session)`);
     },
   },
+  {
+    version: 2,
+    name: "corroborations remember what they added and can be withdrawn (task #12)",
+    up(sql) {
+      // trust: the tier the corroborating write had. added_sources: the source ids it linked to the
+      // entry that weren't there before (JSON). withdrawn_at/by: set when its session is rolled back.
+      for (const [col, type] of [["trust", "TEXT"], ["added_sources", "TEXT"], ["withdrawn_at", "INTEGER"], ["withdrawn_by", "TEXT"]]) {
+        if (!hasColumn(sql, "corroborations", col)) sql.exec(`ALTER TABLE corroborations ADD COLUMN ${col} ${type}`);
+      }
+      sql.exec(`CREATE INDEX IF NOT EXISTS corroborations_session ON corroborations (session)`);
+    },
+  },
 ];
