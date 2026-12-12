@@ -5,6 +5,9 @@
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:8787";
+// A stand-in for the operator's own Worker (test/operator), bound to Trust's Operator entrypoint:
+// the only way to reach operator powers. Everything at BASE is the public Worker.
+const OPERATOR = process.env.OPERATOR_URL ?? "http://localhost:8789";
 let demo;
 let admin; // this space's admin token
 const tokens = {}; // session id -> agent token
@@ -19,6 +22,11 @@ async function api(method, path, body, token) {
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
+  return { status: res.status, data: await res.json() };
+}
+// The operator's own Worker: same calls, through the Operator entrypoint.
+async function op(method, path, body, headers = {}) {
+  const res = await fetch(`${OPERATOR}/api${path}`, { method, headers: { "content-type": "application/json", ...headers }, body: body ? JSON.stringify(body) : undefined });
   return { status: res.status, data: await res.json() };
 }
 const post = async (p, b) => {
@@ -434,6 +442,97 @@ await test("the judge endpoint scores a pair without storing it", async () => {
   assert.equal(out[0].relation, "contradicts");
 });
 
+// ---------- paging: list reads come a page at a time, and the pages cover everything once ----------
+await test("activity, graph, relations, conflicts, reviews and the export bundle page with cursors", async () => {
+  const raw = async (p) => {
+    const r = await fetch(`${BASE}/api/demo/${demo}${p}`, { headers: { authorization: `Bearer ${admin}` } });
+    assert.equal(r.status, 200, p);
+    return { data: await r.json(), next: r.headers.get("x-next-cursor") };
+  };
+  const key = (x) => JSON.stringify(x);
+
+  // activity: ?limit= pages, ?before=<next> goes older; together they are the whole stream once.
+  const whole = (await get("/activity?limit=5000")).data.events;
+  assert.ok(whole.length > 6, "enough activity to page");
+  const seen = [];
+  let before = null;
+  for (let n = 0; n < 200; n++) {
+    const page = (await get(`/activity?limit=3${before === null ? "" : `&before=${before}`}`)).data;
+    assert.ok(page.events.length >= Math.min(3, whole.length - seen.length), "a page is full until the end");
+    assert.ok(page.events.every((e) => before === null || e.at < before), "older than the cursor");
+    seen.push(...page.events);
+    if (page.next === null || page.next === undefined) break;
+    before = page.next;
+  }
+  assert.ok(before !== null, "the first page said there was more");
+  assert.deepEqual(seen.map(key).sort(), whole.map(key).sort(), "activity pages cover every event once");
+
+  // graph: each scope's page carries `next`; ?scope=&after= reads on.
+  const full = (await get("/graph")).data.graphs.contoso;
+  assert.equal(full.next, null, "a small scope fits in one page");
+  const ids = [], rels = [];
+  let g = (await get("/graph?limit=2")).data.graphs.contoso;
+  assert.equal(g.entries.length, 2);
+  for (let n = 0; ; n++) {
+    ids.push(...g.entries.map((e) => e.id)); rels.push(...g.relations.map((r) => r.n));
+    assert.ok(g.relations.every((r) => g.entries.some((e) => e.id === r.a)), "a judgment comes with the page of its first memory");
+    if (!g.next) break;
+    assert.ok(n < 100);
+    g = (await get(`/graph?scope=contoso&limit=2&after=${encodeURIComponent(g.next)}`)).data.graphs.contoso;
+  }
+  assert.deepEqual(ids, full.entries.map((e) => e.id), "graph pages cover every memory once, in order");
+  assert.deepEqual(rels.sort(), full.relations.map((r) => r.n).sort(), "and every judgment once");
+  assert.deepEqual(Object.keys((await get("/graph?scope=contoso")).data.graphs), ["contoso"]);
+  assert.equal((await get("/graph?scope=nope")).status, 404);
+
+  // relations, conflicts, reviews: the body stays an array; X-Next-Cursor says there is more.
+  const sp = (await post("/sessions", { scope: "northwind", agent: "pager", supervisor: "Avery" })).data;
+  for (const entry of [(await remember(sp, "northwind", { title: "Paging rule", body: "Statements are paged twenty lines at a time.", sources: [{ uri: "billing/statements.md", hash: "p0" }] })).data.id, (await remember(sp, "northwind", { title: "Paging review", body: "Invoices are paged fifty to a screen.", sources: [{ uri: "billing/ui.md", hash: "p1" }] })).data.id]) {
+    assert.equal((await post("/promote", { scope: "northwind", entry })).status, 200, "a review to page through");
+  }
+  for (const [route, total] of [["/relations/contoso", (await get("/relations/contoso")).data], ["/conflicts/contoso", (await get("/conflicts/contoso")).data], ["/reviews", (await get("/reviews")).data]]) {
+    assert.ok(total.length >= 1, `${route} has rows`);
+    const all = [];
+    let after = null;
+    for (let n = 0; n < 100; n++) {
+      const r = await raw(`${route}?limit=1${after === null ? "" : `&after=${encodeURIComponent(after)}`}`);
+      assert.ok(Array.isArray(r.data) && r.data.length === 1, `${route} page of one`);
+      all.push(...r.data);
+      if (r.next === null) break;
+      after = r.next;
+    }
+    assert.deepEqual(all.map(key), total.map(key), `${route} pages cover every row once`);
+  }
+
+  // the OKF bundle: a page of memories, with log.md and index.md for that page.
+  const bundle = (await get("/export/contoso")).data;
+  assert.equal(bundle.next, null);
+  const files = [];
+  let after = null;
+  for (let n = 0; n < 100; n++) {
+    const b = (await get(`/export/contoso?limit=2${after === null ? "" : `&after=${encodeURIComponent(after)}`}`)).data;
+    const mine = b.files.filter((f) => f.path.startsWith("entries/"));
+    assert.ok(mine.length <= 2);
+    for (const f of mine) assert.ok(b.files.find((x) => x.path === "index.md").content.includes(f.path), "index lists the page");
+    files.push(...mine.map((f) => f.path));
+    if (!b.next) break;
+    after = b.next;
+  }
+  assert.ok(after !== null, "contoso needs more than one page of two");
+  assert.deepEqual(files, bundle.files.filter((f) => f.path.startsWith("entries/")).map((f) => f.path), "bundle pages cover every memory once");
+});
+
+// ---------- observability: every API request has an id that matches its log line ----------
+await test("API and MCP responses carry X-Request-Id, keeping a caller's own", async () => {
+  const r = await fetch(`${BASE}/api/demo/${demo}/stats`, { headers: { authorization: `Bearer ${admin}` } });
+  assert.match(r.headers.get("x-request-id") ?? "", /^[0-9a-f-]{36}$/);
+  const mine = await fetch(`${BASE}/api/demo/${demo}/stats`, { headers: { authorization: `Bearer ${admin}`, "x-request-id": "trusthq-req-1" } });
+  assert.equal(mine.headers.get("x-request-id"), "trusthq-req-1");
+  const m = await fetch(`${BASE}/mcp/${demo}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.ok(m.headers.get("x-request-id"));
+  assert.equal((await fetch(`${BASE}/`)).headers.get("x-request-id"), null, "static pages aren't logged");
+});
+
 // ---------- stats: stored memory count by scope, per space ----------
 {
   const mk = async () => {
@@ -619,7 +718,7 @@ if (process.env.TRUST_DEV_LOGIN === "1") {
 // ---------- de-identify: client names with punctuation are matched literally ----------
 await test("promote strips client names like C++ Corp and Acme.io, literally", async () => {
   const def = { name: "Punctuated", scopes: [{ id: "cpp", kind: "matter", client: "C++ Corp" }, { id: "acme", kind: "matter", client: "Acme.io" }, { id: "firm", kind: "precedent" }] };
-  const made = (await api("POST", "/spaces", def)).data;
+  const made = (await op("POST", "/spaces", def)).data;
   const s = (await api("POST", `/spaces/${made.space}/sessions`, { scope: "cpp", agent: "intake", supervisor: "Avery" }, made.adminToken)).data;
   const e = (await api("POST", `/spaces/${made.space}/remember`, { title: "C++ Corp's invoices", body: "C++ Corp pays late. Acme.io pays on time; AcmeXio is someone else.", sources: [{ uri: "cpp/ar.md", hash: "c1" }] }, s.token)).data;
   const r = await api("POST", `/spaces/${made.space}/promote`, { scope: "cpp", entry: e.id }, made.adminToken);
@@ -629,10 +728,137 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   assert.ok(r.data.proposed.includes("AcmeXio"), "the dot in Acme.io is not a wildcard");
 });
 
+// ---------- retention: off unless the operator sets a policy for the space ----------
+{
+  const made = (await op("POST", "/spaces", { name: "Retention", scopes: [{ id: "proj", kind: "project" }] })).data;
+  const space = made.space;
+  const adm = made.adminToken;
+  const s = (await api("POST", `/spaces/${space}/sessions`, { scope: "proj", agent: "keeper", supervisor: "Rae" }, adm)).data;
+  const memo = { title: "Backups run nightly", body: "Backups run every night at 2am UTC.", sources: [{ uri: "ops/backups.md", hash: "b1" }] };
+  const a = (await api("POST", `/spaces/${space}/remember`, memo, s.token)).data;
+  await api("POST", `/spaces/${space}/remember`, memo, s.token); // the same again: a judgment record
+  await api("POST", `/spaces/${space}/source-changed`, { scope: "proj", uri: "ops/backups.md", hash: "b2" }, adm); // v2: stale
+  await api("POST", `/spaces/${space}/reverify`, { scope: "proj", entry: a.id, sources: [{ uri: "ops/backups.md", hash: "b2" }] }, adm); // v3: active
+  await api("POST", `/spaces/${space}/recall`, { query: "backups nightly" }, s.token);
+  const hist = async () => (await api("GET", `/spaces/${space}/history/proj/${a.id}`, undefined, adm)).data;
+  const graph = async () => (await api("GET", `/spaces/${space}/graph`, undefined, adm)).data;
+
+  await test("retention: with no policy nothing is pruned", async () => {
+    const r = (await api("GET", `/spaces/${space}/retention`, undefined, adm)).data;
+    assert.deepEqual(r, { policy: {}, pruned_at: null });
+    const before = await hist();
+    assert.ok(before.length >= 3, "three versions to start with");
+    const out = (await op("POST", `/spaces/${space}/prune`, {})).data;
+    assert.equal(out.pruned, null);
+    assert.deepEqual(await hist(), before);
+    assert.ok((await graph()).graphs.proj.receipts.length >= 1);
+  });
+
+  await test("retention: only the operator sets a policy, and bad settings are refused", async () => {
+    const pub = await fetch(`${BASE}/api/spaces/${space}/retention`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${adm}` }, body: JSON.stringify({ audit_days: 1 }) });
+    assert.equal(pub.status, 404, "not the space's admin");
+    assert.equal((await fetch(`${BASE}/api/spaces/${space}/prune`, { method: "POST", headers: { authorization: `Bearer ${adm}` } })).status, 404);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { forever_days: 3 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { audit_days: -1 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { audit_days: "30" })).status, 400);
+    assert.equal((await api("GET", `/spaces/${space}/retention`, undefined, s.token)).status, 403, "agents can't read it");
+  });
+
+  await test("retention: a policy prunes old receipts, judgments, in-between versions and audit, never custody", async () => {
+    const tiny = 1e-9; // days: anything older than a fraction of a millisecond
+    const set = (await op("POST", `/spaces/${space}/retention`, { receipts_days: tiny, relations_days: tiny, versions_days: tiny, audit_days: tiny, actor: "plan" })).data;
+    assert.deepEqual(Object.keys(set.policy).sort(), ["audit_days", "receipts_days", "relations_days", "versions_days"]);
+    assert.equal(set.pruned_at, null);
+    await new Promise((r) => setTimeout(r, 20));
+    // A write to a space with a policy that hasn't been pruned today runs the prune.
+    const b = (await api("POST", `/spaces/${space}/remember`, { title: "Restores tested monthly", body: "A restore is tested on the first Monday of each month.", sources: [{ uri: "ops/restore.md", hash: "r1" }] }, s.token)).data;
+    assert.ok(b.id);
+    const after = (await api("GET", `/spaces/${space}/retention`, undefined, adm)).data;
+    assert.ok(after.pruned_at > 0, "the write ran it");
+    const h = await hist();
+    assert.deepEqual(h.map((v) => v.version), [1, h.at(-1).version], "the first and current versions stay");
+    assert.ok(h.at(-1).version >= 3);
+    const g = await graph();
+    assert.equal(g.graphs.proj.receipts.length, 0, "old receipts are gone");
+    assert.equal(g.graphs.proj.relations.length, 0, "old judgments are gone");
+    assert.deepEqual(g.graphs.proj.entries.map((e) => e.id).sort(), [a.id, b.id].sort(), "memories stay");
+    assert.ok(g.graphs.proj.entries.every((e) => e.sources.length), "with their sources");
+    assert.ok(g.audit.every((x) => x.action === "prune" || x.at > after.pruned_at - 1), "old audit rows are gone");
+    assert.ok(g.audit.some((x) => x.action === "prune" && x.actor === "retention"), "the prune is on the audit");
+    assert.equal((await api("GET", `/spaces/${space}/verify/proj/${a.id}`, undefined, adm)).data.valid, true, "signatures still hold");
+    const forced = (await op("POST", `/spaces/${space}/prune`, { actor: "ops" })).data;
+    assert.ok(forced.pruned.scopes.proj, "the operator can run it now");
+    assert.equal((await op("POST", `/spaces/${space}/retention`, { receipts_days: null, relations_days: 0, versions_days: null, audit_days: null })).data.policy && true, true);
+    assert.deepEqual((await api("GET", `/spaces/${space}/retention`, undefined, adm)).data.policy, {}, "null or 0 keeps forever again");
+  });
+}
+
+// ---------- quotas: the operator sets per-space limits, core meters and enforces them ----------
+{
+  const made = (await op("POST", "/spaces", { name: "Quotas", scopes: [{ id: "proj", kind: "project" }] })).data;
+  const space = made.space;
+  const adm = made.adminToken;
+  const s = (await api("POST", `/spaces/${space}/sessions`, { scope: "proj", agent: "metered", supervisor: "Quinn" }, adm)).data;
+  const write = (n) => api("POST", `/spaces/${space}/remember`, { title: `Rule ${n}`, body: `Quota rule number ${n} is written down.`, sources: [{ uri: `q/${n}.md`, hash: `h${n}` }] }, s.token);
+  const usage = async () => (await api("GET", `/spaces/${space}/usage`, undefined, adm)).data;
+
+  await test("quotas: core meters requests, writes and recalls per space", async () => {
+    const before = await usage();
+    assert.deepEqual(before.quotas, {}, "no limits until the operator sets some");
+    assert.match(before.month, /^\d{4}-\d{2}$/);
+    assert.equal((await write(1)).status, 200);
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "quota rule" }, s.token)).status, 200);
+    const after = await usage();
+    assert.equal(after.usage.writes - before.usage.writes, 1);
+    assert.equal(after.usage.recalls - before.usage.recalls, 1);
+    assert.equal(after.usage.requests - before.usage.requests, 2, "every authenticated request counts once; reading usage is free");
+    assert.equal(after.months[0].month, after.month);
+  });
+
+  await test("quotas: only the operator sets them, and bad values are refused", async () => {
+    const pub = await fetch(`${BASE}/api/spaces/${space}/quotas`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${adm}` }, body: JSON.stringify({ writes_per_month: 1000000 }) });
+    assert.equal(pub.status, 404, "not even the space's admin can raise its own limits");
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { nope: 3 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: -1 })).status, 400);
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: 1.5 })).status, 400);
+    assert.equal((await op("POST", "/spaces/nosuchspace/quotas", { writes_per_month: 3 })).status, 404);
+  });
+
+  await test("quotas: over a limit is 429 with Retry-After, and lifting it lets requests through", async () => {
+    const used = (await usage()).usage.writes;
+    const set = (await op("POST", `/spaces/${space}/quotas`, { writes_per_month: used + 1, actor: "billing" })).data;
+    assert.equal(set.quotas.writes_per_month, used + 1);
+    assert.equal((await write(2)).status, 200, "the last write within the limit");
+    const res = await fetch(`${BASE}/api/spaces/${space}/remember`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${s.token}` }, body: JSON.stringify({ title: "Rule 3", body: "Quota rule number 3 is written down." }) });
+    assert.equal(res.status, 429);
+    assert.ok(Number(res.headers.get("retry-after")) > 0);
+    const err = await res.json();
+    assert.equal(err.quota, "writes_per_month");
+    assert.equal(err.limit, used + 1);
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "quota rule" }, s.token)).status, 200, "recalls have their own quota");
+    assert.equal((await usage()).usage.writes, used + 1, "a refused write isn't counted");
+    assert.equal((await op("POST", `/spaces/${space}/quotas`, { writes_per_month: null })).status, 200);
+    assert.equal((await write(3)).status, 200, "no limit again");
+
+    await op("POST", `/spaces/${space}/quotas`, { requests_per_minute: 1 });
+    const limited = await api("GET", `/spaces/${space}/scopes`, undefined, adm);
+    // The minute may roll over between calls; either way one of two quick reads is refused or the window reset.
+    const second = limited.status === 429 ? limited : await api("GET", `/spaces/${space}/scopes`, undefined, adm);
+    assert.equal(second.status, 429);
+    assert.equal(second.data.quota, "requests_per_minute");
+    const u = await usage();
+    assert.equal(u.quotas.requests_per_minute, 1, "usage is still readable over quota");
+    assert.equal((await api("GET", `/spaces/${space}/usage`, undefined, s.token)).status, 403, "agents can't read usage");
+    assert.equal((await op("GET", `/spaces/${space}/usage`, undefined, { "x-trust-internal-read": "1" })).status, 200, "the operator reads usage");
+    await op("POST", `/spaces/${space}/quotas`, { requests_per_minute: 0 });
+    assert.equal((await api("GET", `/spaces/${space}/scopes`, undefined, adm)).status, 200);
+  });
+}
+
 // ---------- erase: one scope, or the whole space, from the operator's own Worker ----------
 {
   const def = { name: "Erase", scopes: [{ id: "client-a", kind: "matter", client: "Acme" }, { id: "client-b", kind: "matter", client: "Globex" }, { id: "firm", kind: "precedent" }] };
-  const made = (await api("POST", "/spaces", def)).data;
+  const made = (await op("POST", "/spaces", def)).data;
   const space = made.space;
   const adm = made.adminToken;
   const sa = (await api("POST", `/spaces/${space}/sessions`, { scope: "client-a", agent: "intake", supervisor: "Avery" }, adm)).data;
@@ -650,14 +876,14 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     const pub = (token) => fetch(`${BASE}/api/spaces/${space}/erase`, { method: "POST", headers: { ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ scope: "client-a" }) });
     assert.equal((await pub()).status, 404);
     assert.equal((await pub(adm)).status, 404, "even with the space's admin key");
-    assert.equal((await api("POST", `/spaces/does-not-exist/erase`, { all: true })).status, 404, "unknown space");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "nope" })).status, 404, "unknown scope");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, {})).status, 400, "needs scope or all");
-    assert.equal((await api("POST", `/spaces/${space}/erase`, { scope: "client-a", all: true })).status, 400, "not both");
+    assert.equal((await op("POST", `/spaces/does-not-exist/erase`, { all: true })).status, 404, "unknown space");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, { scope: "nope" })).status, 404, "unknown scope");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, {})).status, 400, "needs scope or all");
+    assert.equal((await op("POST", `/spaces/${space}/erase`, { scope: "client-a", all: true })).status, 400, "not both");
   });
 
   await test("erasing one scope removes its content everywhere and leaves a tombstone", async () => {
-    const r = (await api("POST", `/spaces/${space}/erase`, { scope: "client-a", actor: "user:avery" })).data;
+    const r = (await op("POST", `/spaces/${space}/erase`, { scope: "client-a", actor: "user:avery" })).data;
     assert.deepEqual(r.erased.map((e) => [e.scope, e.count]), [["client-a", 2]]);
     assert.equal(r.total, 2);
     const rec = (await api("POST", `/spaces/${space}/recall`, { query: "wire cutoff" }, sa.token)).data;
@@ -699,7 +925,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   });
 
   await test("erasing the whole space empties every scope; the space itself stays", async () => {
-    const r = (await api("POST", `/spaces/${space}/erase`, { all: true, actor: "user:avery" })).data;
+    const r = (await op("POST", `/spaces/${space}/erase`, { all: true, actor: "user:avery" })).data;
     assert.deepEqual(r.erased.map((e) => e.scope), ["client-a", "client-b", "firm"]);
     assert.equal(r.total, 2);
     const stats = (await api("GET", `/spaces/${space}/stats`, undefined, adm)).data;
@@ -716,8 +942,8 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
   let space, spaceAdmin, sess;
   await test("the operator's own Worker can create a persistent space, with its own scopes and admin token", async () => {
     const def = { name: "Mergery", scopes: [{ id: "mergery", label: "mergery.dev repo", kind: "project" }] };
-    assert.equal((await api("POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
-    const r = (await api("POST", "/spaces", def)).data;
+    assert.equal((await op("POST", "/spaces", { scopes: [{ id: "Bad Id", kind: "project" }] })).status, 400);
+    const r = (await op("POST", "/spaces", def)).data;
     space = r.space;
     spaceAdmin = r.adminToken;
     assert.equal(r.persistent, true);
@@ -740,8 +966,8 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     const pub = (method, path, body, token) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...outside, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
     assert.equal((await pub("POST", `/spaces/${space}/admin-key`, {})).status, 404, "public requests get a plain 404");
     assert.equal((await pub("POST", `/spaces/${space}/admin-key`, {}, spaceAdmin)).status, 404, "even with the space's own admin key");
-    assert.equal((await api("POST", `/spaces/does-not-exist/admin-key`, {})).status, 404, "unknown space");
-    const r = (await api("POST", `/spaces/${space}/admin-key`, {})).data; // no CF-Connecting-IP: the operator's own Worker
+    assert.equal((await op("POST", `/spaces/does-not-exist/admin-key`, {})).status, 404, "unknown space");
+    const r = (await op("POST", `/spaces/${space}/admin-key`, {})).data; // the operator's own Worker
     assert.equal(r.space, space);
     assert.match(r.adminToken, /^trust_adm_/);
     assert.notEqual(r.adminToken, spaceAdmin);
@@ -758,7 +984,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).status, 401, "public, no token");
     assert.equal((await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, sess.token)).status, 403, "public, an agent's token");
     assert.equal(sess.token_expires_at > Date.now(), true, "sessions still expire by default");
-    const d = (await api("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).data; // no CF-Connecting-IP: the operator's own Worker
+    const d = (await op("POST", `/spaces/${space}/sessions`, { ...who, durable: true })).data; // the operator's own Worker
     assert.match(d.token, /^trust_agt_/);
     assert.equal(d.token_expires_at, null, "a durable token has no expiry");
     const byAdmin = await (await pub("POST", `/spaces/${space}/sessions`, { ...who, durable: true }, spaceAdmin)).json();
@@ -769,13 +995,13 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal(wrote.result.isError, false);
     assert.equal((await pub("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).status, 401, "the public can't end it without a token");
     assert.equal((await api("GET", `/spaces/${space}/sessions/${d.id}/end`, undefined, spaceAdmin)).status, 405, "ending a session requires POST");
-    assert.equal((await api("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
+    assert.equal((await op("POST", `/spaces/${space}/sessions/${d.id}/end`, {})).data.status, "ended", "the operator can");
     assert.match((await mcp(d.token, "tools/list")).error.message, /revoked/, "the next MCP call is refused");
-    assert.equal((await api("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even internally");
+    assert.equal((await op("POST", `/demo/${demo}/sessions`, { scope: "contoso", agent: "x", supervisor: "y" })).status, 401, "demo spaces still need their admin key, even for the operator");
   });
 
   await test("MCP path traversal from one space cannot end sessions in another space", async () => {
-    const spaceBRes = await api("POST", "/spaces", { scopes: [{ id: "mergery", label: "Mergery", kind: "project" }] });
+    const spaceBRes = await op("POST", "/spaces", { scopes: [{ id: "mergery", label: "Mergery", kind: "project" }] });
     assert.equal(spaceBRes.status, 200);
     const spaceB = spaceBRes.data.space;
     const adminB = spaceBRes.data.adminToken;
@@ -806,7 +1032,7 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
 
   await test("the operator's own Worker can read a space without its admin key, and only read", async () => {
     const ir = { "x-trust-internal-read": "1" };
-    const inside = (method, path, body) => fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", ...ir }, body: body ? JSON.stringify(body) : undefined });
+    const inside = (method, path, body) => fetch(`${OPERATOR}/api${path}`, { method, headers: { "content-type": "application/json", ...ir }, body: body ? JSON.stringify(body) : undefined });
     const outside = (path, token) => fetch(`${BASE}/api${path}`, { headers: { ...ir, "cf-connecting-ip": "203.0.113.9", ...(token ? { authorization: `Bearer ${token}` } : {}) } });
     const e = (await api("POST", `/spaces/${space}/remember`, { title: "Notice period is 30 days", body: "The engagement letter sets a 30-day notice period.", sources: [{ uri: "docs/engagement-letter.pdf", hash: "v3" }] }, sess.token)).data;
     for (const p of ["", "/scopes", "/activity", "/graph", `/history/mergery/${e.id}`, `/why/mergery/${e.id}`, `/impact/mergery/${e.id}`, "/conflicts/mergery", "/stats", "/export?format=json", "/export/mergery?format=json"]) {
@@ -814,13 +1040,37 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
       assert.equal((await outside(`/spaces/${space}${p}`)).status, 401, `public GET ${p || "/"} still needs the token`);
       assert.equal((await outside(`/spaces/${space}${p}`, spaceAdmin)).status, 200, `public GET ${p || "/"} with the token`);
     }
-    assert.equal((await api("GET", `/spaces/${space}/graph`)).status, 401, "without the header, a local request is not admin");
+    assert.equal((await op("GET", `/spaces/${space}/graph`)).status, 401, "without the header, the operator is not admin");
+    assert.equal((await fetch(`${BASE}/api/spaces/${space}/graph`, { headers: ir })).status, 401, "a public request with the header, and no CF-Connecting-IP, is not admin");
     assert.equal((await inside("GET", `/spaces/${space}/reviews`)).status, 401, "reads outside the list still need the token");
     assert.equal((await inside("POST", `/spaces/${space}/remember`, { title: "x", body: "y" })).status, 401, "internal remember refused");
     assert.equal((await inside("POST", `/spaces/${space}/rollback`, { scope: "mergery", session: sess.id })).status, 401, "internal rollback refused");
     assert.equal((await inside("POST", `/spaces/${space}/retract`, { scope: "mergery", entry: e.id })).status, 401, "internal retract refused");
     assert.equal((await inside("POST", `/spaces/${space}/scopes`, { id: "nope", kind: "project" })).status, 401, "internal scope add refused");
     assert.equal((await inside("DELETE", `/spaces/${space}?confirm=${space}`)).status, 401, "internal delete refused");
+  });
+
+  await test("no public request is the operator, with or without CF-Connecting-IP", async () => {
+    const live = (await op("POST", `/spaces/${space}/sessions`, { scope: "mergery", agent: "keeper", supervisor: "ci" })).data;
+    const routes = [
+      ["POST", "/spaces", { scopes: [{ id: "x", kind: "project" }] }],
+      ["POST", `/spaces/${space}/admin-key`, {}],
+      ["POST", `/spaces/${space}/erase`, { all: true }],
+      ["POST", `/spaces/${space}/sessions`, { scope: "mergery", agent: "x", supervisor: "y", durable: true }],
+      ["POST", `/spaces/${space}/sessions/${live.id}/end`, {}],
+      ...["", "/scopes", "/activity", "/graph", "/conflicts/mergery", "/stats", "/export?format=json"].map((p) => ["GET", `/spaces/${space}${p}`]),
+    ];
+    // No header at all is how a local run, a self-hosted workerd or a header-stripping proxy looks.
+    const looks = { "no CF-Connecting-IP": {}, "a public CF-Connecting-IP": { "cf-connecting-ip": "203.0.113.9" }, "a loopback CF-Connecting-IP": { "cf-connecting-ip": "127.0.0.1" } };
+    for (const [how, h] of Object.entries(looks)) {
+      for (const [method, path, body] of routes) {
+        const r = await fetch(`${BASE}/api${path}`, { method, headers: { "content-type": "application/json", "x-trust-internal-read": "1", ...h }, body: body ? JSON.stringify(body) : undefined });
+        assert.ok([401, 403, 404].includes(r.status), `${method} ${path || "/"} with ${how}: ${r.status}`);
+      }
+    }
+    assert.equal((await api("POST", `/spaces/${space}/recall`, { query: "notice period" }, live.token)).status, 200, "the session wasn't ended");
+    assert.equal((await api("GET", `/spaces/${space}/stats`, undefined, spaceAdmin)).data.total > 0, true, "nothing was erased");
+    await op("POST", `/spaces/${space}/sessions/${live.id}/end`, {});
   });
 
   await test("the JSON export pages through a scope with every version and recall", async () => {
@@ -879,6 +1129,17 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal(okRes.status, 200);
     assert.equal(okRes.data.trust, "unverified");
     assert.equal(okRes.data.derivation, "inferred");
+  });
+
+  await test("admin routes reject unknown scope ids with 404", async () => {
+    assert.equal((await api("GET", `/spaces/${space}/relations/does-not-exist`, undefined, spaceAdmin)).status, 404, "relations/:scope");
+    assert.equal((await api("GET", `/spaces/${space}/conflicts/does-not-exist`, undefined, spaceAdmin)).status, 404, "conflicts/:scope");
+    assert.equal((await api("POST", `/spaces/${space}/conflicts/c-1`, { scope: "does-not-exist", decision: "keep_both" }, spaceAdmin)).status, 404, "POST conflicts");
+    assert.equal((await api("POST", `/spaces/${space}/rollback`, { scope: "does-not-exist", session: sess.id }, spaceAdmin)).status, 404, "rollback");
+    assert.equal((await api("POST", `/spaces/${space}/remove-source`, { scope: "does-not-exist", uri: "x" }, spaceAdmin)).status, 404, "remove-source");
+    assert.equal((await api("POST", `/spaces/${space}/source-changed`, { scope: "does-not-exist", uri: "x", hash: "h" }, spaceAdmin)).status, 404, "source-changed");
+    assert.equal((await api("POST", `/spaces/${space}/reverify`, { scope: "does-not-exist", entry: "e-1" }, spaceAdmin)).status, 404, "reverify");
+    assert.equal((await api("POST", `/spaces/${space}/promote`, { scope: "does-not-exist", entry: "e-1" }, spaceAdmin)).status, 404, "promote");
   });
 
   await test("deleting a space needs confirmation and removes everything", async () => {

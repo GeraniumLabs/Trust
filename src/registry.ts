@@ -3,8 +3,10 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
+import { migrate, REGISTRY_MIGRATIONS } from "./schema";
+import { importWrappedKey, keks, newWrappedKey, unwrap, wrap, type KeyEnv, type WrappedKey } from "./keys";
 
-export interface RegistryEnv {
+export interface RegistryEnv extends KeyEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
 }
@@ -35,22 +37,22 @@ export interface ScopeDef {
 
 export type Caller = { kind: "admin" } | { kind: "agent"; session: SessionInfo };
 
+/** Retention settings an operator can give a space, in days. None are set by default. */
+export const RETENTION_KEYS = ["audit_days", "receipts_days", "relations_days", "versions_days"] as const;
+export type RetentionKey = (typeof RETENTION_KEYS)[number];
+/** Per-space limits the operator can set. Unset means no limit. */
+export const QUOTA_KEYS = ["requests_per_minute", "requests_per_month", "writes_per_month", "recalls_per_month"] as const;
+export type QuotaKey = (typeof QUOTA_KEYS)[number];
+/** What one request counts as, besides a request: a write (remember), a recall, or neither. */
+export type Meter = "request" | "write" | "recall";
+const monthOf = (t: number) => new Date(t).toISOString().slice(0, 7);
+
 export class Registry extends DurableObject<RegistryEnv> {
   private ready = false;
 
   private init() {
     if (this.ready) return;
-    const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, label TEXT, client TEXT, kind TEXT, prefix TEXT)`);
-    try {
-      sql.exec(`ALTER TABLE scopes ADD COLUMN prefix TEXT`); // spaces created before prefixes were stored
-    } catch {}
-    sql.exec(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, scope TEXT, agent TEXT, supervisor TEXT, status TEXT, started_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS walls (supervisor TEXT, scope TEXT, reason TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, session TEXT, ref TEXT, title TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT, session TEXT, created_at INTEGER, expires_at INTEGER, revoked_at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS audit (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, scope TEXT, outcome TEXT, detail TEXT)`);
+    migrate(this.ctx.storage, REGISTRY_MIGRATIONS);
     this.ready = true;
   }
 
@@ -81,7 +83,49 @@ export class Registry extends DurableObject<RegistryEnv> {
     const adminToken = newToken("adm");
     sql.exec(`INSERT INTO tokens VALUES (?, 'admin', NULL, ?, NULL, NULL)`, await hashToken(adminToken), Date.now());
     this.log("admin", "setup", "", "ok", "space created; admin token issued");
+    // The space's own signing key, made now when a master key is configured.
+    await this.ensureKeyring("setup");
     return { scopes: await this.scopes(), adminToken };
+  }
+
+  /** This space's id: the name its Registry was reached by. */
+  private get space() {
+    return this.ctx.id.name ?? "";
+  }
+
+  /** The space's signing keys, wrapped. Read-only: an empty list means the space has no keyring yet. */
+  async keyring(): Promise<WrappedKey[]> {
+    this.init();
+    return this.ctx.storage.sql.exec(`SELECT kid, alg, state, wrapped, kek_id, created_at FROM signing_keys ORDER BY created_at`).toArray() as any;
+  }
+
+  /**
+   * Give the space a keyring if it has none and a master key is configured: a new random key as
+   * current. A space created before keyrings gets one on its first write (or a re-sign), and then
+   * the server-wide TRUST_SIGNING_KEY (and its previous key) join it as previous, so what they
+   * signed keeps verifying until it is re-signed. A new space never holds the server key.
+   * Returns the keyring, which stays empty without a master key.
+   */
+  async ensureKeyring(by: string): Promise<WrappedKey[]> {
+    this.init();
+    const existing = await this.keyring();
+    if (existing.length || !this.space || !(await this.exists())) return existing;
+    const [kek] = await keks(this.env);
+    if (!kek) return existing;
+    const keys = [await newWrappedKey(kek, this.space, "current")];
+    for (const legacy of by === "setup" ? [] : [this.env.TRUST_SIGNING_KEY, this.env.TRUST_SIGNING_KEY_PREVIOUS]) {
+      if (!legacy) continue;
+      const k = await importWrappedKey(kek, this.space, legacy, "previous");
+      if (!keys.some((x) => x.kid === k.kid)) keys.push(k);
+    }
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const k of keys) sql.exec(`INSERT OR IGNORE INTO signing_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, k.kid, k.alg, k.state, k.wrapped, k.kek_id, k.created_at, now, by);
+    });
+    const imported = keys.slice(1).map((k) => k.kid);
+    this.log(by, "signing_key", "", "ok", `space signing key ${keys[0].kid} created${imported.length ? `; server key ${imported.join(", ")} kept as previous` : ""}`);
+    return this.keyring();
   }
 
   /** The signed-in person who created this space, if one did. */
@@ -90,6 +134,68 @@ export class Registry extends DurableObject<RegistryEnv> {
     const meta = (k: string) => (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = ?`, k).toArray()[0] as any)?.v ?? null;
     const id = meta("owner_id");
     return id ? { id, login: meta("owner_login") } : null;
+  }
+
+  /** The keyring without key material: kid, algorithm, state, which master key wrapped it, when. */
+  async keyringInfo() {
+    this.init();
+    return this.ctx.storage.sql.exec(`SELECT kid, alg, state, kek_id, created_at, changed_at, by FROM signing_keys ORDER BY created_at`).toArray() as any[];
+  }
+
+  /**
+   * Change the space's signing key (see keys.ts):
+   * - routine: a new current key; the old one becomes previous and keeps verifying until a re-sign.
+   * - compromised: a new current key; the old one is revoked and stops verifying at once (and any
+   *   previous keys with it), so what it signed can only be re-signed by someone vouching for it.
+   * - migrate: only give a space from before keyrings its keyring (as its first write would).
+   * - rewrap: no new key; every key is re-wrapped under the current master key, after TRUST_KEK
+   *   moved to TRUST_KEK_PREVIOUS. Every other reason rewraps too.
+   * Returns the keyring without key material.
+   */
+  async rotateKey(reason: "routine" | "compromised" | "migrate" | "rewrap", by: string) {
+    this.init();
+    if (!(await this.exists())) throw new Error("Unknown space");
+    const all = await keks(this.env);
+    if (!all.length) throw new Error("No master key is configured (TRUST_KEK), so this space can't have its own signing keys.");
+    const sql = this.ctx.storage.sql;
+    const had = (await this.keyring()).length > 0;
+    await this.ensureKeyring(by);
+    const kek = all[0];
+    // Re-wrap every key still wrapped under an older master key.
+    const rewrapped: string[] = [];
+    for (const k of await this.keyring()) {
+      if (k.kek_id === kek.id || k.state === "revoked") continue;
+      const raw = await unwrap(all, this.space, k);
+      if (!raw) continue; // wrapped under a master key this server no longer holds: left as it is
+      sql.exec(`UPDATE signing_keys SET wrapped = ?, kek_id = ?, changed_at = ?, by = ? WHERE kid = ?`, await wrap(kek, this.space, k.kid, raw), kek.id, Date.now(), by, k.kid);
+      rewrapped.push(k.kid);
+    }
+    if (rewrapped.length) this.log(by, "signing_key", "", "ok", `re-wrapped ${rewrapped.join(", ")} under master key ${kek.id}`);
+    if ((reason === "routine" || reason === "compromised") && had) {
+      const next = await newWrappedKey(kek, this.space, "current");
+      const now = Date.now();
+      const old = (sql.exec(`SELECT kid FROM signing_keys WHERE state = 'current'`).toArray() as any[]).map((r) => r.kid as string);
+      const dropped = reason === "compromised" ? (sql.exec(`SELECT kid FROM signing_keys WHERE state = 'previous'`).toArray() as any[]).map((r) => r.kid as string) : [];
+      this.ctx.storage.transactionSync(() => {
+        if (reason === "compromised") sql.exec(`UPDATE signing_keys SET state = 'revoked', wrapped = '', changed_at = ?, by = ? WHERE state IN ('current', 'previous')`, now, by);
+        else sql.exec(`UPDATE signing_keys SET state = 'previous', changed_at = ?, by = ? WHERE state = 'current'`, now, by);
+        sql.exec(`INSERT INTO signing_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, next.kid, next.alg, next.state, next.wrapped, next.kek_id, next.created_at, now, by);
+      });
+      this.log(by, "signing_key", "", "ok", reason === "compromised"
+        ? `signing key ${next.kid} made; ${[...old, ...dropped].join(", ")} revoked (compromised)`
+        : `signing key ${next.kid} made; ${old.join(", ")} kept as previous until re-signed`);
+    }
+    return this.keyringInfo();
+  }
+
+  /** Delete the previous keys, once a full re-sign has moved every memory off them. */
+  async dropPreviousKeys(by: string) {
+    this.init();
+    const kids = (this.ctx.storage.sql.exec(`SELECT kid FROM signing_keys WHERE state = 'previous'`).toArray() as any[]).map((r) => r.kid as string);
+    if (!kids.length) return [];
+    this.ctx.storage.sql.exec(`DELETE FROM signing_keys WHERE state = 'previous'`);
+    this.log(by, "signing_key", "", "ok", `previous signing keys ${kids.join(", ")} deleted: every memory is re-signed`);
+    return kids;
   }
 
   /** A new admin token for the space's owner; every earlier admin token stops working. */
@@ -200,6 +306,149 @@ export class Registry extends DurableObject<RegistryEnv> {
     return { ok: true, count: rows.length + 1, retryAfter: 0 };
   }
 
+  // ---------- retention (opt-in per space) ----------
+  // The policy is the retention table (schema migration 4). Days may be fractional. A missing key
+  // keeps that kind forever; with no policy at all nothing is pruned.
+
+  async retention(): Promise<{ policy: Partial<Record<RetentionKey, number>>; pruned_at: number | null }> {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const policy: Partial<Record<RetentionKey, number>> = {};
+    for (const r of sql.exec(`SELECT k, days FROM retention`).toArray() as any[]) policy[r.k as RetentionKey] = Number(r.days);
+    const at = (sql.exec(`SELECT v FROM meta WHERE k = 'pruned_at'`).toArray()[0] as any)?.v;
+    return { policy, pruned_at: at ? Number(at) : null };
+  }
+
+  /** Set some of the retention policy: days above 0, or 0 / null to keep that kind forever. Keys left out stay. */
+  async setRetention(patch: Record<string, unknown>, actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    for (const k of Object.keys(patch)) if (!(RETENTION_KEYS as readonly string[]).includes(k)) throw new Error(`Unknown retention setting ${k}: use ${RETENTION_KEYS.join(", ")}`);
+    for (const [k, v] of Object.entries(patch)) if (v !== null && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error(`${k} must be a number of days, 0 or null to keep forever`);
+    this.ctx.storage.transactionSync(() => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (!v) sql.exec(`DELETE FROM retention WHERE k = ?`, k);
+        else sql.exec(`INSERT INTO retention VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET days = excluded.days`, k, v);
+      }
+    });
+    this.log(actor, "set_retention", "", "ok", JSON.stringify(patch));
+    return this.retention();
+  }
+
+  /**
+   * Whether this space is due a prune: it has a policy and wasn't pruned in the last day. Claims
+   * the run (records the time) when it is, so concurrent requests don't prune twice.
+   */
+  async claimPrune(force = false) {
+    const { policy, pruned_at } = await this.retention();
+    if (!Object.keys(policy).length) return null;
+    if (!force && pruned_at && Date.now() - pruned_at < 86_400_000) return null;
+    this.ctx.storage.sql.exec(`INSERT INTO meta VALUES ('pruned_at', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, String(Date.now()));
+    return policy;
+  }
+
+  /** The Registry's own share of a prune: audit rows older than audit_days. */
+  async pruneAudit(days: number | undefined, batch = 5000) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    let n = 0;
+    if (days && days > 0) n = sql.exec(`DELETE FROM audit WHERE n IN (SELECT n FROM audit WHERE at < ? LIMIT ?) RETURNING 1`, Date.now() - days * 86_400_000, batch).toArray().length;
+    return n;
+  }
+
+  async logPrune(actor: string, detail: string) {
+    this.init();
+    this.log(actor, "prune", "", "ok", detail);
+  }
+
+  // ---------- quotas and metering ----------
+
+  private quotaMap(): Partial<Record<QuotaKey, number>> {
+    const out: Partial<Record<QuotaKey, number>> = {};
+    for (const r of this.ctx.storage.sql.exec(`SELECT k, v FROM quotas`).toArray() as any[]) out[r.k as QuotaKey] = Number(r.v);
+    return out;
+  }
+
+  private used(period: string, kind: string): number {
+    return Number((this.ctx.storage.sql.exec(`SELECT n FROM usage WHERE period = ? AND kind = ?`, period, kind).toArray()[0] as any)?.n ?? 0);
+  }
+
+  /**
+   * Meter one authenticated request to this space, against the operator's quotas. Every request
+   * counts once; a write (remember) or a recall also counts as one. A request over a quota is
+   * refused and not counted, so a throttled client doesn't push its own limit further away.
+   */
+  async meter(kind: Meter): Promise<{ ok: true } | { ok: false; quota: QuotaKey; limit: number; used: number; retryAfter: number }> {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const month = monthOf(now);
+    const minute = `min:${Math.floor(now / 60_000)}`;
+    const q = this.quotaMap();
+    const toNextMonth = () => { const d = new Date(now); return Math.ceil((Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - now) / 1000); };
+    const checks: [QuotaKey, string, string, () => number][] = [
+      ["requests_per_minute", minute, "requests", () => Math.ceil((60_000 - (now % 60_000)) / 1000)],
+      ["requests_per_month", month, "requests", toNextMonth],
+      ...(kind === "write" ? [["writes_per_month", month, "writes", toNextMonth] as [QuotaKey, string, string, () => number]] : []),
+      ...(kind === "recall" ? [["recalls_per_month", month, "recalls", toNextMonth] as [QuotaKey, string, string, () => number]] : []),
+    ];
+    for (const [key, period, k, retry] of checks) {
+      const limit = q[key];
+      if (!limit) continue;
+      const used = this.used(period, k);
+      if (used >= limit) return { ok: false, quota: key, limit, used, retryAfter: retry() };
+    }
+    const bump = (period: string, k: string) => sql.exec(`INSERT INTO usage VALUES (?, ?, 1) ON CONFLICT (period, kind) DO UPDATE SET n = n + 1`, period, k);
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`DELETE FROM usage WHERE period LIKE 'min:%' AND period != ?`, minute);
+      bump(minute, "requests");
+      bump(month, "requests");
+      if (kind === "write") bump(month, "writes");
+      if (kind === "recall") bump(month, "recalls");
+    });
+    return { ok: true };
+  }
+
+  /** This month's counts, the last twelve months, and the quotas in force (a missing key is no limit). */
+  async usage() {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const months = new Map<string, { month: string; requests: number; writes: number; recalls: number }>();
+    for (const r of sql.exec(`SELECT period, kind, n FROM usage WHERE period NOT LIKE 'min:%' ORDER BY period DESC`).toArray() as any[]) {
+      const m = months.get(r.period) ?? { month: r.period, requests: 0, writes: 0, recalls: 0 };
+      (m as any)[r.kind] = Number(r.n);
+      months.set(r.period, m);
+    }
+    const month = monthOf(Date.now());
+    return {
+      month,
+      usage: months.get(month) ?? { month, requests: 0, writes: 0, recalls: 0 },
+      months: [...months.values()].slice(0, 12),
+      quotas: this.quotaMap(),
+    };
+  }
+
+  /**
+   * Set some of the space's quotas (the operator's control plane, e.g. from a plan or a spend cap).
+   * Each value is a whole number above 0, or null or 0 to remove that limit. Keys left out stay.
+   */
+  async setQuotas(patch: Record<string, unknown>, actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    for (const k of Object.keys(patch)) if (!(QUOTA_KEYS as readonly string[]).includes(k)) throw new Error(`Unknown quota ${k}: use ${QUOTA_KEYS.join(", ")}`);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== null && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) throw new Error(`${k} must be a whole number, 0 or null for no limit`);
+    }
+    this.ctx.storage.transactionSync(() => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (!v) sql.exec(`DELETE FROM quotas WHERE k = ?`, k);
+        else sql.exec(`INSERT INTO quotas VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, k, v);
+      }
+    });
+    this.log(actor, "set_quotas", "", "ok", JSON.stringify(patch));
+    return this.usage();
+  }
+
   async countOp() {
     this.init();
     const n = this.next("ops");
@@ -291,16 +540,19 @@ export class Registry extends DurableObject<RegistryEnv> {
     };
   }
 
-  /** Sessions, merges and the audit trail as activity events, newest first. */
-  async activity(limit: number) {
+  /** Sessions, merges and the audit trail as activity events, newest first, before `before` (see Scope.activity). */
+  async activity(limit: number, before = Number.MAX_SAFE_INTEGER) {
     this.init();
     const sql = this.ctx.storage.sql;
+    // The newest `limit` rows before the cursor, plus every row tied with the last one's time.
+    const newest = (table: string, where: string) =>
+      sql.exec(`SELECT * FROM ${table} WHERE ${where} at < ?1 AND at >= IFNULL((SELECT at FROM ${table} WHERE ${where} at < ?1 ORDER BY at DESC LIMIT 1 OFFSET ?2), 0) ORDER BY at DESC`, before, limit - 1).toArray() as any[];
     const out: any[] = [];
-    for (const r of sql.exec(`SELECT * FROM audit ORDER BY n DESC LIMIT ?`, limit).toArray() as any[]) {
-      if (r.action === "authenticate") continue; // unknown-token noise; refusals that matter are logged by authorize
+    // "authenticate" rows are unknown-token noise; refusals that matter are logged by authorize.
+    for (const r of newest("audit", "action != 'authenticate' AND")) {
       out.push({ at: r.at, kind: r.outcome === "denied" || r.outcome === "rejected" ? "refused" : r.action === "start_session" ? "session" : r.action === "end_session" ? "session_end" : r.action === "source_changed" ? "source_changed" : "admin", actor: r.actor, action: r.action, scope: r.scope, outcome: r.outcome, detail: r.detail });
     }
-    for (const c of sql.exec(`SELECT * FROM changes ORDER BY at DESC LIMIT ?`, limit).toArray() as any[]) {
+    for (const c of newest("changes", "")) {
       out.push({ at: c.at, kind: "change", session: c.session, ref: c.ref, detail: c.title });
     }
     return out;

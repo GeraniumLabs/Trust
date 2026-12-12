@@ -240,22 +240,27 @@ export function parseSystemOne(resp: any, n: number, judge: string, ms: number):
   });
 }
 
-const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> => {
+const withTimeout = <T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> => {
+  const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, rej) => (timer = setTimeout(() => rej(new Error(`timed out after ${ms} ms`)), ms)));
-  return Promise.race([p, timeout]).finally(() => timer && clearTimeout(timer));
+  const timeout = new Promise<never>((_, rej) => (timer = setTimeout(() => {
+    const err = new Error(`timed out after ${ms} ms`);
+    ac.abort(err);
+    rej(err);
+  }, ms)));
+  return Promise.race([fn(ac.signal), timeout]).finally(() => timer && clearTimeout(timer));
 };
 
 abstract class ModelJudge implements Judge {
   abstract name: string;
   constructor(protected timeoutMs: number, private fallback = new HeuristicJudge()) {}
-  protected abstract call(body: unknown): Promise<unknown>;
+  protected abstract call(body: unknown, signal?: AbortSignal): Promise<unknown>;
   protected abstract selector(): string;
   async judge(newer: MemoryText, older: MemoryText[]): Promise<Judgment[]> {
     if (!older.length) return [];
     const t0 = Date.now();
     try {
-      const resp = await withTimeout(this.call(systemOneRequest(this.selector(), newer, older)), this.timeoutMs);
+      const resp = await withTimeout((signal) => this.call(systemOneRequest(this.selector(), newer, older), signal), this.timeoutMs);
       return parseSystemOne(resp, Math.min(older.length, 64), this.name, Date.now() - t0);
     } catch (err) {
       const reason = `${this.name} failed: ${(err as Error).message}`;
@@ -287,12 +292,13 @@ export class SystemOneJudge extends ModelJudge {
   protected selector() {
     return this.model;
   }
-  protected async call(body: unknown) {
+  protected async call(body: unknown, signal?: AbortSignal) {
     const url = `${this.baseUrl.replace(/\/+$/, "").replace(/\/v1\/systemone$/, "")}/v1/systemone`;
     const r = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", ...(this.key ? { authorization: `Bearer ${this.key}` } : {}) },
       body: JSON.stringify(body),
+      signal,
     });
     // Keep the start of the error body: providers name the bad field or model there.
     if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text().catch(() => "")).slice(0, 200)}`);
@@ -347,11 +353,20 @@ export function makeJudge(env: JudgeEnv): Judge {
 // missing binding or URL can't silently turn a model run into a heuristic run.
 export function resolveJudge(env: JudgeEnv): { judge: Judge; requested: string; warning: string | null } {
   const mode = (env.TRUST_JUDGE || "auto").toLowerCase();
-  const timeout = env.TRUST_JUDGE_TIMEOUT_MS ? Number(env.TRUST_JUDGE_TIMEOUT_MS) : undefined;
+  let timeout: number | undefined;
+  let timeoutWarning: string | null = null;
+  if (env.TRUST_JUDGE_TIMEOUT_MS !== undefined && env.TRUST_JUDGE_TIMEOUT_MS !== "") {
+    const parsed = Number(env.TRUST_JUDGE_TIMEOUT_MS);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      timeoutWarning = `Invalid TRUST_JUDGE_TIMEOUT_MS "${env.TRUST_JUDGE_TIMEOUT_MS}"; using default timeout.`;
+    } else {
+      timeout = parsed;
+    }
+  }
   const pick = (judge: Judge, warning: string | null = null) => ({ judge, requested: mode, warning });
-  if (mode === "heuristic") return pick(new HeuristicJudge());
-  if ((mode === "workers-ai" || mode === "auto") && env.AI) return pick(new WorkersAIJudge(env.AI, env.TRUST_JUDGE_MODEL || "@cf/cloudflare/clef-flash", timeout ?? 1500));
-  if ((mode === "systemone" || mode === "auto") && env.TRUST_JUDGE_URL) return pick(new SystemOneJudge(env.TRUST_JUDGE_URL, env.TRUST_JUDGE_MODEL || "kev-4b", env.TRUST_JUDGE_KEY, timeout ?? 5000));
+  if (mode === "heuristic") return pick(new HeuristicJudge(), timeoutWarning);
+  if ((mode === "workers-ai" || mode === "auto") && env.AI) return pick(new WorkersAIJudge(env.AI, env.TRUST_JUDGE_MODEL || "@cf/cloudflare/clef-flash", timeout ?? 1500), timeoutWarning);
+  if ((mode === "systemone" || mode === "auto") && env.TRUST_JUDGE_URL) return pick(new SystemOneJudge(env.TRUST_JUDGE_URL, env.TRUST_JUDGE_MODEL || "kev-4b", env.TRUST_JUDGE_KEY, timeout ?? 5000), timeoutWarning);
   if (mode === "workers-ai") return pick(new HeuristicJudge(), "TRUST_JUDGE=workers-ai but there is no Workers AI binding (AI). Run `npm run dev`, not `dev:offline`, and check wrangler.jsonc has the ai binding. Using the heuristic.");
   if (mode === "systemone") return pick(new HeuristicJudge(), "TRUST_JUDGE=systemone but TRUST_JUDGE_URL is not set. Using the heuristic.");
   if (mode !== "auto") return pick(new HeuristicJudge(), `Unknown TRUST_JUDGE "${mode}". Using the heuristic.`);

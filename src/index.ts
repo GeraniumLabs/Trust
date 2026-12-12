@@ -1,19 +1,23 @@
 // Trust v1: agent memory that knows where every memory came from.
 // Worker = API router + static demo page. Registry DO authorizes; Scope DOs store.
 
-import { Registry, type ScopeDef } from "./registry";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { Registry, type RetentionKey, type ScopeDef } from "./registry";
 import { Scope } from "./scope";
 import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
+import { keks, type KeyEnv } from "./keys";
+import { observed, type ObserveEnv } from "./observe";
+import { limitParam, newestPage, PAGE_MAX } from "./page";
 
 export { Registry, Scope };
 
-interface Env extends AuthEnv {
+interface Env extends AuthEnv, KeyEnv, ObserveEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
   ASSETS: Fetcher;
-  // Persistent spaces are made by people signed in with GitHub (or by the operator's own Workers over a
-  // service binding); demo spaces by anyone. These limit how many. A day is 24 hours; "0" is no limit.
+  // Persistent spaces are made by people signed in with GitHub (or by the operator's own Workers through the
+  // Operator entrypoint); demo spaces by anyone. These limit how many. A day is 24 hours; "0" is no limit.
   TRUST_SPACES_PER_USER?: string; // persistent spaces per person a day, default 20
   TRUST_SPACES_PER_IP?: string; // demo spaces per visitor IP a day, default 10
   TRUST_SPACES_PER_DAY?: string; // all new spaces on the server a day, default 1000
@@ -40,6 +44,13 @@ function validScope(s: any): ScopeDef {
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const fail = (message: string, status = 400) => json({ error: message }, status);
+// A list read, one page at a time. The body stays a plain array, as before paging; when more
+// remain, X-Next-Cursor holds the value to pass as ?after= for the next page.
+const paged = ({ items, next }: { items: unknown[]; next: string | null }) => {
+  const res = json(items);
+  if (next !== null) res.headers.set("x-next-cursor", next);
+  return res;
+};
 
 // A 404 for a browser page, in the same plain style as the sign-in pages in auth.ts.
 const notFoundPage = () =>
@@ -96,34 +107,46 @@ function influenced(recalledBy: any[], changes: any[]) {
 }
 
 const DAY = 24 * 3600 * 1000;
+
+/** Prune a space by its retention policy: each scope, then the audit. Logged to the audit. */
+async function pruneSpace(env: Env, space: string, reg: Registry, policy: Partial<Record<RetentionKey, number>>, actor: string) {
+  const scopes: Record<string, { receipts: number; relations: number; versions: number; more: boolean }> = {};
+  for (const d of await reg.scopes()) scopes[d.id] = await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).prune(policy);
+  const audit = await reg.pruneAudit(policy.audit_days);
+  const total = (k: "receipts" | "relations" | "versions") => Object.values(scopes).reduce((n, s) => n + s[k], 0);
+  await reg.logPrune(actor, `receipts ${total("receipts")}, relations ${total("relations")}, versions ${total("versions")}, audit ${audit}`);
+  return { scopes, audit };
+}
 const limitOf = (v: string | undefined, d: number) => (v === undefined || v === "" || isNaN(Number(v)) ? d : Math.max(0, Number(v)));
 
 /**
- * Calls from the operator's own Workers over a service binding carry no CF-Connecting-IP (Cloudflare
- * sets it on every request from the internet, and it can't be removed from outside); local
- * development has none or a loopback one. These may create spaces without a person signed in.
+ * Who reached the Worker. Operator powers (creating spaces without a person, rotating admin keys,
+ * erasing, starting and ending sessions without a token, reading as admin) come only through the
+ * named `Operator` entrypoint below, which the operator's own Workers reach over a service binding
+ * (`{ "service": "trust", "entrypoint": "Operator" }`). The public `fetch` never has them, whatever
+ * headers a request carries: nothing a caller sends can make it the operator.
  */
-function internal(req: Request) {
-  if (req.headers.has("x-trust-self-call")) return false;
-  const ip = req.headers.get("cf-connecting-ip");
-  return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
+interface Via {
+  operator: boolean;
 }
+const PUBLIC: Via = { operator: false };
+const OPERATOR: Via = { operator: true };
 
 /**
- * Read-only admin for the operator's own Worker (U4): a GET from an internal caller that asks for it
- * with `X-Trust-Internal-Read: 1` counts as admin, for these reads only. The operator's control
+ * Read-only admin for the operator's own Worker (U4): a GET through the Operator entrypoint that asks
+ * for it with `X-Trust-Internal-Read: 1` counts as admin, for these reads only. The operator's control
  * plane never holds a space's admin token, but its logs, explorer and export need to read a space.
- * The header keeps plain local requests (which are also "internal") behaving as before; a public
- * caller can send it but always carries CF-Connecting-IP, so it changes nothing for them.
+ * The header keeps the operator's other calls from reading as admin by accident; a public caller can
+ * send it, and it changes nothing for them.
  */
-const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "export"]);
+const INTERNAL_READS = new Set(["", "scopes", "activity", "graph", "history", "why", "impact", "conflicts", "stats", "usage", "retention", "export"]);
 
 /**
  * The per-space actions a GET may reach. Everything else changes something and needs POST (or
  * DELETE, for the space itself), so a link or an <img> on another site can never run it, even
  * though the owner's SameSite=Lax sign-in cookie rides along on top-level GETs.
  */
-const GET_ACTIONS = new Set([...INTERNAL_READS, "verify", "reviews", "relations", "judge-config"]);
+const GET_ACTIONS = new Set([...INTERNAL_READS, "verify", "reviews", "relations", "judge-config", "signing-key"]);
 function methodAllowed(method: string, action: string | undefined) {
   if (method === "GET") return GET_ACTIONS.has(action ?? "");
   if (method === "DELETE") return !action;
@@ -131,20 +154,28 @@ function methodAllowed(method: string, action: string | undefined) {
 }
 /** What a signed-in owner may read with the cookie alone, without the admin key: the space page's reads. */
 const OWNER_READS = INTERNAL_READS;
-function internalRead(req: Request, action: string | undefined) {
-  return req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && internal(req) && INTERNAL_READS.has(action ?? "");
+function internalRead(req: Request, via: Via, action: string | undefined) {
+  return via.operator && req.method === "GET" && req.headers.get("x-trust-internal-read") === "1" && INTERNAL_READS.has(action ?? "");
 }
 
 const counter = (env: Env, name: string) => env.REGISTRY.get(env.REGISTRY.idFromName(`__limit:${name}`)) as unknown as Registry;
 const tooMany = (what: string, retryAfter: number) =>
   new Response(JSON.stringify({ error: `${what} Try again in ${Math.ceil(retryAfter / 3600)} hour(s).` }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(retryAfter) } });
 
+const localRun = (req: Request) => {
+  const ip = req.headers.get("cf-connecting-ip");
+  return !ip || /^(127\.|::1$|::ffff:127\.)/.test(ip);
+};
+
 /** A 429 when this caller, or the whole server, has created its share of spaces today; else null. */
-async function creationLimit(req: Request, env: Env, user: User | null): Promise<Response | null> {
+async function creationLimit(req: Request, env: Env, via: Via, user: User | null): Promise<Response | null> {
   if (user) {
     const mine = await counter(env, `user:${user.id}`).hit(limitOf(env.TRUST_SPACES_PER_USER, 20), DAY);
     if (!mine.ok) return tooMany("You've created as many spaces as one person can today.", mine.retryAfter);
-  } else if (!internal(req)) {
+  } else if (!via.operator && !localRun(req)) {
+    // Per visitor, by the IP Cloudflare's edge reports. A local run (no IP, or a loopback one) has
+    // no visitor to count and meets only the server-wide limit below, as before. This header only
+    // picks a rate-limit bucket; it grants nothing.
     const ip = req.headers.get("cf-connecting-ip")!;
     const tag = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`trust-ip:${ip}`)))).slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
     const mine = await counter(env, `ip:${tag}`).hit(limitOf(env.TRUST_SPACES_PER_IP, 10), DAY);
@@ -160,7 +191,18 @@ const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Beare
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  fetch: (req: Request, env: Env) => observed(req, env, "public", () => route(req, env, PUBLIC)),
+};
+
+/** The operator's own Workers, over a service binding to this entrypoint: see Via above. */
+export class Operator extends WorkerEntrypoint<Env> {
+  fetch(req: Request) {
+    return observed(req, this.env, "operator", () => route(req, this.env, OPERATOR));
+  }
+}
+
+async function route(req: Request, env: Env, via: Via): Promise<Response> {
+  {
     const url = new URL(req.url);
     const signin = await authRoutes(req, env, url);
     if (signin) return signin;
@@ -196,7 +238,7 @@ const handler = {
         return fail("Not found", 404);
       }
       // Persistent spaces need a signed-in person (or the operator's own Worker); demos are open.
-      if (parts[1] === "spaces" && parts.length === 2 && req.method === "POST" && !user && !internal(req)) {
+      if (parts[1] === "spaces" && parts.length === 2 && req.method === "POST" && !user && !via.operator) {
         return json({ error: "Sign in with GitHub to create a space.", signIn: signInReady(env) ? "/auth/github?return=/new/" : null }, 401);
       }
       // TRUST_DISABLE_DEMO=1: no throwaway demo spaces, so POST /api/demo answers 404, before any
@@ -206,7 +248,7 @@ const handler = {
       }
       // POST /api/demo -> a throwaway demo space (an hour, capped).
       if (parts[1] === "demo" && parts.length === 2 && req.method === "POST") {
-        const limited = await creationLimit(req, env, null);
+        const limited = await creationLimit(req, env, via, null);
         if (limited) return limited;
         const id = crypto.randomUUID().slice(0, 8);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
@@ -222,7 +264,7 @@ const handler = {
         if (defs.filter((d: ScopeDef) => d.kind === "precedent").length > 1) return fail("a space has at most one precedent scope", 400);
         // Count against the creation limits only once the request is valid, so a malformed POST
         // doesn't use up a visitor's (or the server's) quota.
-        const limited = await creationLimit(req, env, user);
+        const limited = await creationLimit(req, env, via, user);
         if (limited) return limited;
         const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
@@ -233,22 +275,22 @@ const handler = {
         return json({ space: id, persistent: true, scopes: defs, adminToken });
       }
       // POST /api/spaces/:id/admin-key -> a new admin token for a space, from the operator's own
-      // Worker over a service binding (the same internal rule as space creation above): earlier
+      // Worker through the Operator entrypoint (as space creation above): earlier
       // admin tokens stop working, the new one is returned once. Public requests get a plain 404,
       // so a leaked key can't be used to mint a fresh one from outside.
       if (parts[1] === "spaces" && parts[3] === "admin-key" && !parts[4] && req.method === "POST") {
-        if (!internal(req)) return fail("Not found", 404);
+        if (!via.operator) return fail("Not found", 404);
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         return json({ space: parts[2], url: `${url.origin}/api/spaces/${parts[2]}`, adminToken: await reg.newAdminKey("operator") });
       }
-      // POST /api/spaces/:id/erase -> erase memories, from the operator's own Worker only (the same
-      // internal rule as admin-key above; public requests get a plain 404, even with the admin key).
+      // POST /api/spaces/:id/erase -> erase memories, from the operator's own Worker only (through the
+      // Operator entrypoint, as admin-key above; public requests get a plain 404, even with the admin key).
       // { scope, actor } erases one scope; { all: true, actor } erases every scope in the space.
       // The space, its scopes and sessions stay; each erased scope keeps a tombstone (who, when,
       // how many, no content) that activity, why, history and impact report.
       if (parts[1] === "spaces" && parts[3] === "erase" && !parts[4] && req.method === "POST") {
-        if (!internal(req)) return fail("Not found", 404);
+        if (!via.operator) return fail("Not found", 404);
         const space = parts[2];
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
@@ -271,6 +313,76 @@ const handler = {
         }
         return json({ space, erased, total: erased.reduce((n, e) => n + e.count, 0) });
       }
+      // POST /api/spaces/:id/retention -> set the space's retention policy, from the operator's own
+      // Worker only (as erase above). { audit_days, receipts_days, relations_days, versions_days },
+      // each days (fractions allowed), or 0 / null to keep that kind forever; keys left out stay.
+      // No policy, the default, means nothing is pruned. POST /api/spaces/:id/prune runs a prune
+      // now; otherwise one runs at most once a day, on a write to the space.
+      if (parts[1] === "spaces" && (parts[3] === "retention" || parts[3] === "prune") && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        const actor = `operator:${String(body?.actor || "operator").slice(0, 200)}`;
+        if (parts[3] === "prune") {
+          const policy = await reg.claimPrune(true);
+          if (!policy) return json({ space: parts[2], policy: {}, pruned: null });
+          return json({ space: parts[2], policy, pruned: await pruneSpace(env, parts[2], reg, policy, actor) });
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return fail("retention needs an object of settings", 400);
+        const { actor: _a, ...settings } = body;
+        try {
+          return json({ space: parts[2], ...(await reg.setRetention(settings, actor)) });
+        } catch (err) {
+          return fail((err as Error).message, 400);
+        }
+      }
+      // POST /api/spaces/:id/quotas -> set a space's quotas, from the operator's own Worker only (as
+      // erase above): { requests_per_minute, requests_per_month, writes_per_month, recalls_per_month },
+      // each a whole number, or 0 / null for no limit; keys left out stay as they are. Answers with
+      // the space's usage, as GET usage does. A request over a quota gets 429 with Retry-After.
+      if (parts[1] === "spaces" && parts[3] === "quotas" && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return fail("quotas needs an object of limits", 400);
+        const { actor, ...limits } = body;
+        try {
+          return json({ space: parts[2], ...(await reg.setQuotas(limits, `operator:${String(actor || "operator").slice(0, 200)}`)) });
+        } catch (err) {
+          return fail((err as Error).message, 400);
+        }
+      }
+      // POST /api/spaces/:id/resign -> recover signatures after a signing-key rotation or loss, from the
+      // operator's own Worker only (as erase above). { scope } or { all: true }, with { actor }.
+      // Memories signed with TRUST_SIGNING_KEY_PREVIOUS are re-signed with the current key. Ones whose
+      // signature can't be checked (unknown key, legacy, unsigned) are re-signed only with
+      // { acceptUnverified: true }, and each records who vouched for it. Tampered ones are only listed.
+      if (parts[1] === "spaces" && parts[3] === "resign" && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const space = parts[2];
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        if (!env.TRUST_SIGNING_KEY && !(await keks(env)).length) return fail("No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY): set one before re-signing.", 409);
+        const all = body.all === true;
+        if (all === (typeof body.scope === "string")) return fail("resign needs either { scope } or { all: true }", 400);
+        const defs = await reg.scopes();
+        const targets = all ? defs : defs.filter((d) => d.id === body.scope);
+        if (!targets.length) return fail("Unknown scope", 404);
+        const actor = String(body.actor || "operator").slice(0, 200);
+        const scopes = [];
+        for (const d of targets) {
+          const stub = env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope;
+          scopes.push({ scope: d.id, ...(await stub.resignAll(actor, body.acceptUnverified === true)) });
+        }
+        // After a full re-sign nothing is signed with the space's previous keys, so they go, unless a
+        // memory was tampered with: its key stays so it keeps reporting tampered, never something to vouch for.
+        let dropped: string[] = [];
+        if (all && !scopes.some((s) => s.tampered.length)) {
+          dropped = await reg.dropPreviousKeys(`operator:${actor}`);
+          if (dropped.length) for (const d of defs) await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).reloadKeys();
+        }
+        return json({ space, acceptUnverified: body.acceptUnverified === true, scopes, droppedKeys: dropped });
+      }
       // Demo and persistent spaces share every other route: /api/demo/:id/... and /api/spaces/:id/...
       if ((parts[1] !== "demo" && parts[1] !== "spaces") || !parts[2]) return fail("Not found", 404);
 
@@ -282,6 +394,12 @@ const handler = {
       if (!methodAllowed(req.method, action)) return fail("Method not allowed", 405);
       await reg.countOp();
       const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
+      // Retention: a space with a policy is pruned at most once a day, on a write (growth comes from
+      // writes, and reads stay one call cheaper). Without a policy this never prunes anything.
+      if (req.method === "POST" && action === "remember") {
+        const policy = await reg.claimPrune();
+        if (policy) await pruneSpace(env, demo, reg, policy, "retention");
+      }
 
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
@@ -289,7 +407,7 @@ const handler = {
       const caller = await reg.authenticate(bearer(req));
       // A space's owner, signed in, may read it in the browser (GET of OWNER_READS only) without pasting its admin key.
       const ownerReading = !caller && req.method === "GET" && OWNER_READS.has(action ?? "") && !!user && (await reg.owner().catch(() => null))?.id === user.id;
-      const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, action));
+      const isAdmin = caller?.kind === "admin" || ownerReading || (!caller && internalRead(req, via, action));
       const agent = caller?.kind === "agent" ? caller.session : null;
       const needAdmin = () => (isAdmin ? null : fail("This needs the admin token for this space.", caller ? 403 : 401));
       const needAgent = () => {
@@ -297,6 +415,18 @@ const handler = {
         if (body.session && body.session !== agent.id) return fail(`This token is for session ${agent.id}, not ${body.session}.`, 403);
         return null;
       };
+      // Quotas: every request made with a token (or by the signed-in owner) is metered against the
+      // limits the operator set for this space; remember also counts as a write, recall as a recall.
+      // Reading usage is never refused, so a client over its quota can still see why.
+      if ((caller || ownerReading) && action !== "usage") {
+        const kind = req.method === "POST" && action === "remember" ? "write" : req.method === "POST" && action === "recall" ? "recall" : "request";
+        const m = await reg.meter(kind);
+        if (!m.ok) {
+          const res = json({ error: `This space is over its quota: ${m.quota} is ${m.limit}.`, quota: m.quota, limit: m.limit, used: m.used }, 429);
+          res.headers.set("retry-after", String(m.retryAfter));
+          return res;
+        }
+      }
       // Reads of one scope: the admin may read any; an agent only what authorize() allows.
       const canRead = async (scope: string) => {
         if (isAdmin) return null;
@@ -307,6 +437,7 @@ const handler = {
 
       const spaceScopes = await reg.scopes();
       const scopeDef = (id: string) => spaceScopes.find((x) => x.id === id);
+      const requireScope = (id: unknown): Response | null => (typeof id === "string" && scopeDef(id) ? null : fail("Unknown scope", 404));
       const precedent = spaceScopes.find((x) => x.kind === "precedent")?.id ?? null;
 
       // GET /api/spaces/:id -> the space and its scopes; DELETE -> delete it and all its memory.
@@ -325,6 +456,25 @@ const handler = {
       }
 
       switch (action) {
+        // GET signing-key -> the space's signing keys: kid, state, algorithm, never key material.
+        // POST signing-key { reason, actor } -> change them (Registry.rotateKey). The space's admin
+        // may make a routine rotation; "compromised", "migrate" and "rewrap" are for the operator's
+        // own Worker. Re-sign afterwards (POST /api/spaces/:id/resign) to move memories to the new key.
+        case "signing-key": {
+          const operator = !caller && parts[1] === "spaces" && via.operator;
+          if (!isAdmin && !operator) return needAdmin()!;
+          if (req.method === "GET") return json({ space: demo, keys: await reg.keyringInfo() });
+          if (req.method !== "POST") return fail("Method not allowed", 405);
+          const reason = body.reason ?? "routine";
+          if (!["routine", "compromised", "migrate", "rewrap"].includes(reason)) return fail("reason must be routine, compromised, migrate or rewrap", 400);
+          if (reason !== "routine" && !operator) return fail("Only the operator can revoke, migrate or re-wrap a space's keys.", 403);
+          if (!(await keks(env)).length) return fail("No master key is configured (TRUST_KEK), so spaces can't have their own signing keys.", 409);
+          const by = operator ? `operator:${String(body.actor || "operator").slice(0, 200)}` : "admin";
+          const keys = await reg.rotateKey(reason, by);
+          for (const d of spaceScopes) await scopeStub(d.id).reloadKeys();
+          return json({ space: demo, reason, current: keys.find((k) => k.state === "current")?.kid ?? null, keys });
+        }
+
         case "scopes": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method === "GET") return json(spaceScopes);
@@ -336,11 +486,11 @@ const handler = {
         }
 
         case "sessions": {
-          // The operator's own Worker over a service binding (the internal rule used for space
+          // The operator's own Worker through the Operator entrypoint (as for space
           // creation and admin-key rotation) may start and end sessions without a token, so a
           // hosted control plane that holds no admin tokens can issue and revoke agent credentials.
           // Persistent spaces only, like admin-key rotation; demo spaces keep needing their key.
-          const operator = !caller && parts[1] === "spaces" && internal(req);
+          const operator = !caller && parts[1] === "spaces" && via.operator;
           // POST sessions/:id/end — the admin, the operator, or the agent ending its own session.
           if (parts[4] && parts[5] === "end") {
             if (req.method !== "POST") return fail("Method not allowed", 405);
@@ -397,7 +547,9 @@ const handler = {
 
         case "relations": {
           { const denied = needAdmin(); if (denied) return denied; }
-          return json(await scopeStub(parts[4]).relations());
+          { const bad = requireScope(parts[4]); if (bad) return bad; }
+          const after = Math.max(0, Math.floor(Number(url.searchParams.get("after"))) || 0);
+          return paged(await scopeStub(parts[4]).relations(after, limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
         }
 
         case "recall": {
@@ -438,6 +590,7 @@ const handler = {
 
         case "remove-source": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).removeBySource(body.uri, "admin");
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
           await reg.logEvent("admin", "remove_source", body.scope, "ok", `${body.uri}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
@@ -446,6 +599,7 @@ const handler = {
 
         case "rollback": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).rollbackSession(body.session, "admin");
           await reg.logEvent("admin", "rollback_session", body.scope, "ok", `${body.session}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
           return json(out);
@@ -458,6 +612,7 @@ const handler = {
 
         case "promote": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const entry = await scopeStub(body.scope).getEntry(body.entry);
           if (!entry) return fail("Unknown entry", 404);
           if (!precedent) return fail("This space has no precedent scope to promote into.", 400);
@@ -473,7 +628,7 @@ const handler = {
         case "reviews": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (!precedent) return fail("This space has no precedent scope.", 400);
-          if (req.method === "GET") return json(await scopeStub(precedent).reviews());
+          if (req.method === "GET") return paged(await scopeStub(precedent).reviews(url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
           const out = await scopeStub(precedent).decideReview(parts[4], !!body.approve, body.reviewer ?? "reviewer", scopeDef(precedent)?.prefix ?? precedent);
           await reg.logEvent(body.reviewer ?? "reviewer", "review", precedent, out.review.status, `${parts[4]}${out.entry ? ` -> ${out.entry.id}` : ""}`);
           return json(out);
@@ -511,6 +666,7 @@ const handler = {
 
         case "source-changed": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           // Without both, nothing can be compared and the call would flag nothing yet answer 200.
           if (typeof body.uri !== "string" || !body.uri || typeof body.hash !== "string" || !body.hash) return fail("source-changed needs a uri and the new hash", 400);
           const out = await scopeStub(body.scope).sourceChanged(body.uri, body.hash, "source-watch");
@@ -521,12 +677,17 @@ const handler = {
 
         case "reverify": {
           { const denied = needAdmin(); if (denied) return denied; }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           return json(await scopeStub(body.scope).reverify(body.entry, body.reviewer ?? "reviewer", body.sources ?? []));
         }
 
         case "conflicts": {
           { const denied = needAdmin(); if (denied) return denied; }
-          if (req.method === "GET") return json(await scopeStub(parts[4]).conflicts());
+          if (req.method === "GET") {
+            { const bad = requireScope(parts[4]); if (bad) return bad; }
+            return paged(await scopeStub(parts[4]).conflicts(url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
+          }
+          { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).resolveConflict(parts[4], body.decision, body.reviewer ?? "reviewer", body.note ?? "");
           await reg.logEvent(body.reviewer ?? "reviewer", "resolve_conflict", body.scope, "ok", `${parts[4]}: ${body.decision}`);
           return json(out);
@@ -555,32 +716,58 @@ const handler = {
           }
           const sc = scopeDef(parts[4]);
           if (!sc) return fail("Unknown scope", 404);
-          return json(await scopeStub(sc.id).exportBundle(sc.label));
+          // The OKF bundle, a page of memories at a time (?after=&limit=, at most 500): follow `next`.
+          return json(await scopeStub(sc.id).exportBundle(sc.label, url.searchParams.get("after"), limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX)));
         }
 
         // GET activity -> one time-ordered stream of what happened in the space: writes, recalls,
-        // judge decisions, status changes, conflicts, sessions, merges and refusals. ?limit=, default 1500.
+        // judge decisions, status changes, conflicts, sessions, merges and refusals. ?limit=, default
+        // 1500, at most 5000. A full page carries `next`: pass it as ?before= for older events. Events
+        // from the same millisecond stay on one page, so a page can run a little over the limit.
         case "activity": {
           { const denied = needAdmin(); if (denied) return denied; }
-          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 1500));
+          const limit = limitParam(url.searchParams.get("limit"), 1500, 5000);
+          const b = Number(url.searchParams.get("before"));
+          const before = url.searchParams.has("before") && Number.isFinite(b) ? b : Number.MAX_SAFE_INTEGER;
           const events: any[] = [];
-          for (const sc of spaceScopes) for (const e of await scopeStub(sc.id).activity(limit)) events.push({ ...e, scope: sc.id });
-          events.push(...(await reg.activity(limit)));
-          events.sort((a, b) => b.at - a.at);
-          return json({ events: events.slice(0, limit), sessions: (await reg.state()).sessions, scopes: spaceScopes });
+          for (const sc of spaceScopes) for (const e of await scopeStub(sc.id).activity(limit, before)) events.push({ ...e, scope: sc.id });
+          events.push(...(await reg.activity(limit, before)));
+          const page = newestPage(events, limit);
+          const next = page.length >= limit ? page[page.length - 1].at : null;
+          return json({ events: page, next, sessions: (await reg.state()).sessions, scopes: spaceScopes });
         }
 
         case "graph": {
           { const denied = needAdmin(); if (denied) return denied; }
           const state = await reg.state();
           const scopes: Record<string, unknown> = {};
-          for (const s of spaceScopes) scopes[s.id] = await scopeStub(s.id).graph();
+          // Each scope's graph is one page (?limit=, default and at most 500 memories) with its own
+          // `next`. ?scope=<id>&after=<next> returns the following page of that scope alone.
+          const limit = limitParam(url.searchParams.get("limit"), PAGE_MAX, PAGE_MAX);
+          const only = url.searchParams.get("scope");
+          if (only !== null && !scopeDef(only)) return fail("Unknown scope", 404);
+          for (const s of spaceScopes) if (only === null || s.id === only) scopes[s.id] = await scopeStub(s.id).graph(only === null ? null : url.searchParams.get("after"), limit);
           return json({ ...state, graphs: scopes });
         }
 
         // GET stats -> stored memory count per scope and the space total, for dashboards and plan
         // caps. One COUNT(*) per scope DO; entries are never deleted row-by-row, so this is a
         // short in-memory scan, cheap enough to call daily per space.
+        // GET retention -> the policy the operator set (empty: nothing is pruned) and when it last ran.
+        case "retention": {
+          { const denied = needAdmin(); if (denied) return denied; }
+          if (req.method !== "GET") return fail("Not found", 404);
+          return json(await reg.retention());
+        }
+
+        // GET usage -> this month's metered requests, writes and recalls, the last twelve months,
+        // and the quotas the operator set (none means no limit).
+        case "usage": {
+          { const denied = needAdmin(); if (denied) return denied; }
+          if (req.method !== "GET") return fail("Not found", 404);
+          return json(await reg.usage());
+        }
+
         case "stats": {
           { const denied = needAdmin(); if (denied) return denied; }
           if (req.method !== "GET") return fail("Not found", 404);
@@ -600,8 +787,8 @@ const handler = {
     } catch (e: any) {
       return fail(String(e?.message ?? e), 400);
     }
-  },
-};
+  }
+}
 
 (globalThis as any).__trustSelf = (req: Request, env: Env) => handler.fetch(req, env);
 export default handler;
@@ -689,7 +876,6 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${token}`,
-          "x-trust-self-call": "1",
         },
         body: body ? JSON.stringify(body) : undefined,
       }),

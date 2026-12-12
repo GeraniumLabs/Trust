@@ -4,6 +4,9 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status, TrustTier, UnsureNote } from "./types";
+import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
+import { migrate, SCOPE_MIGRATIONS } from "./schema";
+import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
 import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TTL_MS = 60 * 60 * 1000;
@@ -14,21 +17,24 @@ const TRUST_RANK: Record<TrustTier, number> = { unverified: 0, sourced: 1, revie
 
 const NEIGHBOURS = 5;
 
-interface ScopeEnv extends JudgeEnv {
-  // HMAC key for memory signatures (`wrangler secret put TRUST_SIGNING_KEY`). Unset, nothing is signed
-  // and every verify answers valid: false: there is no built-in fallback key.
-  TRUST_SIGNING_KEY?: string;
-  // The key before the last rotation: signatures made with it still verify until the memory is next
-  // changed (and so re-signed with the current key).
-  TRUST_SIGNING_KEY_PREVIOUS?: string;
+interface ScopeEnv extends JudgeEnv, KeyEnv {
+  // Memories are signed with the space's own key, from its keyring in the Registry (see keys.ts),
+  // when TRUST_KEK (the master key) is configured. A space without a keyring yet signs with
+  // TRUST_SIGNING_KEY, the server-wide key, and verifies with it and TRUST_SIGNING_KEY_PREVIOUS.
+  // With neither, nothing is signed and every verify answers valid: false: there is no built-in key.
+  REGISTRY: DurableObjectNamespace;
 }
 
-const NO_KEY = "No signing key is configured (TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
+const NO_KEY = "No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
+const KEK_MISSING = "This space has its own signing keys, but the master key that unwraps them (TRUST_KEK) isn't configured here, so this server can't sign or verify its memories.";
 
-/** A short, public id for a signing key, so a signature says which key made it. */
-async function keyId(key: string) {
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`trust-signing-key-id:${key}`));
-  return [...new Uint8Array(d)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
+/** The keys this scope signs and verifies with: its space's keyring, or the server key. */
+interface Keys {
+  current: SigningKey | null;
+  byKid: Map<string, SigningKey>;
+  revoked: Set<string>;
+  source: "keyring" | "server";
+  missing?: string; // why there is no current key
 }
 
 export class Scope extends DurableObject<ScopeEnv> {
@@ -38,6 +44,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   private secondImpl: Judge | null | undefined;
   // Entries whose status changed since they were last signed; signPending() re-signs them.
   private unsigned = new Set<string>();
+  // The space's keyring, unwrapped, for this object's lifetime. reloadKeys() drops it after a rotation.
+  private keyCache: Keys | null = null;
 
   private get judge(): Judge {
     return (this.judgeImpl ??= makeJudge(this.env));
@@ -51,29 +59,8 @@ export class Scope extends DurableObject<ScopeEnv> {
   private init() {
     if (this.ready) return;
     const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entries (
-      id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, status TEXT, trust TEXT, derivation TEXT,
-      origin_agent TEXT, origin_session TEXT, origin_supervisor TEXT, origin_step INTEGER,
-      version INTEGER, created_at INTEGER, updated_at INTEGER, signature TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS conflicts (id TEXT PRIMARY KEY, a TEXT, b TEXT, reason TEXT, status TEXT, resolution TEXT, reviewer TEXT, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_versions (id TEXT, version INTEGER, status TEXT, body TEXT, actor TEXT, note TEXT, at INTEGER, PRIMARY KEY (id, version))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, uri TEXT, hash TEXT, kind TEXT)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_sources (entry TEXT, source TEXT, PRIMARY KEY (entry, source))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS entry_parents (entry TEXT, parent TEXT, PRIMARY KEY (entry, parent))`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS receipts (n INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT, version INTEGER, session TEXT, step INTEGER, rank INTEGER, at INTEGER)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, from_ref TEXT, title TEXT, original TEXT, proposed TEXT, removed TEXT, status TEXT, reviewer TEXT, entry TEXT, at INTEGER)`);
-    // Every judgment the judge made on a write, kept for audit and for calibrating thresholds.
-    sql.exec(`CREATE TABLE IF NOT EXISTS relations (n INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, b TEXT, relation TEXT, confidence REAL, judge TEXT, fallback TEXT, ms INTEGER, action TEXT, at INTEGER)`);
-    // A write judged to duplicate an existing entry: its origin and sources, kept on that entry.
-    sql.exec(`CREATE TABLE IF NOT EXISTS corroborations (n INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT, agent TEXT, session TEXT, supervisor TEXT, step INTEGER, sources TEXT, judge TEXT, confidence REAL, at INTEGER)`);
-    // Pairs the judge wasn't sure about. No action was taken; the agent was told and decides.
-    sql.exec(`CREATE TABLE IF NOT EXISTS unsure (id TEXT PRIMARY KEY, entry TEXT, other TEXT, first_rel TEXT, first_conf REAL, first_judge TEXT, second_rel TEXT, second_conf REAL, second_judge TEXT, status TEXT, decided_by TEXT, decision TEXT, at INTEGER)`);
-    // Erasures: what was erased, by whom and when, never what it said. The custody record of a
-    // deliberate deletion, so the chain shows an erasure rather than a gap.
-    sql.exec(`CREATE TABLE IF NOT EXISTS tombstones (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, count INTEGER, up_to INTEGER)`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS receipts_entry ON receipts (entry)`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS entries_session ON entries (origin_session)`);
+    migrate(this.ctx.storage, SCOPE_MIGRATIONS);
+    // Full-text search is optional (LIKE matching stands in), so it stays outside the migrations.
     try {
       sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(id UNINDEXED, title, body)`);
       this.fts = true;
@@ -135,7 +122,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     if (!refs.length) return 0;
     const sql = this.ctx.storage.sql;
     let n = 0;
-    for (const ref of refs) n += sql.exec(`DELETE FROM reviews WHERE from_ref = ? AND status != 'approved'`, ref).rowsWritten;
+    for (const ref of refs) n += sql.exec(`DELETE FROM reviews WHERE from_ref = ? AND status != 'approved'`, ref).toArray().length;
     return n;
   }
 
@@ -396,9 +383,10 @@ export class Scope extends DurableObject<ScopeEnv> {
     return this.judge.judge(newer, older);
   }
 
-  async relations() {
+  /** Judge decisions, oldest first, one page at a time: `after` is the last `n` already seen. */
+  async relations(after = 0, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM relations ORDER BY n`).toArray();
+    return pageOf(this.ctx.storage.sql.exec(`SELECT * FROM relations WHERE n > ? ORDER BY n LIMIT ?`, after, limit + 1).toArray() as any[], limit, (r) => String(r.n));
   }
 
   // ---------- attestation ----------
@@ -413,17 +401,65 @@ export class Scope extends DurableObject<ScopeEnv> {
     });
   }
 
-  private async hmac(key: string, e: Entry) {
-    const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(this.canonical(e)));
-    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  /** This scope's space: Scopes are reached by the name "<space>:<scope>". */
+  private get space() {
+    return (this.ctx.id.name ?? "").split(":")[0];
   }
 
-  /** `<key id>:<hex HMAC-SHA256>` with the current key, or null when no key is configured. */
+  /**
+   * The keys to sign and verify with. A space with a keyring uses only its own keys. One without
+   * uses the server key, until its first write (`create`) gives it a keyring when TRUST_KEK is set;
+   * reads never create one.
+   */
+  private async keys(create: boolean): Promise<Keys> {
+    if (this.keyCache) return this.keyCache;
+    let ring: WrappedKey[] = [];
+    if (this.space) {
+      const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName(this.space)) as any;
+      ring = create ? await reg.ensureKeyring("first-write") : await reg.keyring();
+    }
+    if (ring.length) {
+      const all = await keks(this.env);
+      const out: Keys = { current: null, byKid: new Map(), revoked: new Set(), source: "keyring" };
+      for (const k of ring) {
+        if (k.state === "revoked") { out.revoked.add(k.kid); continue; }
+        const raw = await unwrap(all, this.space, k);
+        if (!raw) continue; // wrapped under a master key this server doesn't hold
+        const sk = { kid: k.kid, state: k.state, key: await hmacKey(raw) };
+        out.byKid.set(k.kid, sk);
+        if (k.state === "current") out.current = sk;
+      }
+      if (!out.current) out.missing = all.length ? "the space's current signing key can't be unwrapped with the master key held here (TRUST_KEK)" : KEK_MISSING;
+      else this.keyCache = out;
+      return out;
+    }
+    const out: Keys = { current: null, byKid: new Map(), revoked: new Set(), source: "server", missing: NO_KEY };
+    for (const [key, state] of [[this.env.TRUST_SIGNING_KEY, "current"], [this.env.TRUST_SIGNING_KEY_PREVIOUS, "previous"]] as const) {
+      if (!key) continue;
+      const sk = { kid: await keyId(key), state, key: await hmacKey(key) } as SigningKey;
+      if (!out.byKid.has(sk.kid)) out.byKid.set(sk.kid, sk);
+      if (state === "current") { out.current = sk; out.missing = undefined; }
+    }
+    return out;
+  }
+
+  /** Forget the unwrapped keys, so the next sign or verify reads the keyring again (after a rotation). */
+  async reloadKeys() {
+    this.keyCache = null;
+  }
+
+  /** Which keys this scope uses, for the operator: kids and states, never key material. */
+  async signingKeys() {
+    this.init();
+    const k = await this.keys(false);
+    return { source: k.source, current: k.current?.kid ?? null, verifies: [...k.byKid.keys()], revoked: [...k.revoked], ...(k.missing ? { reason: k.missing } : {}) };
+  }
+
+  /** `<key id>:<hex HMAC-SHA256>` with the current key, or null when there is none. */
   private async sign(e: Entry) {
-    const key = this.env.TRUST_SIGNING_KEY;
-    if (!key) return null;
-    return `${await keyId(key)}:${await this.hmac(key, e)}`;
+    const { current } = await this.keys(true);
+    if (!current) return null;
+    return `${current.kid}:${await hmacHex(current.key, this.canonical(e))}`;
   }
 
   /** Sign an entry as it is now stored. */
@@ -438,20 +474,81 @@ export class Scope extends DurableObject<ScopeEnv> {
     for (const id of [...this.unsigned]) await this.resign(id);
   }
 
+  /**
+   * Check an entry's signature. `code` says why it isn't valid, for code that acts on it:
+   * no_key (no key to check with), unsigned, legacy (signed before key ids), revoked_key (signed
+   * with a key the space revoked), unknown_key (signed with a key this space doesn't hold: lost,
+   * or rotated out), or tampered (the key is held but the memory changed after it was signed).
+   */
+  private async check(e: Entry) {
+    const signature = e.signature ?? null;
+    const keys = await this.keys(false);
+    if (!keys.byKid.size && !keys.revoked.size) return { valid: false, code: "no_key", reason: keys.missing ?? NO_KEY, signature };
+    const [kid, sig] = (e.signature ?? "").split(":");
+    if (!sig) {
+      return e.signature
+        ? { valid: false, code: "legacy", reason: "signed before signatures carried a key id; it is re-signed on its next change", signature }
+        : { valid: false, code: "unsigned", reason: "not signed", signature };
+    }
+    if (keys.revoked.has(kid)) {
+      return { valid: false, code: "revoked_key", kid, signature, reason: `signed with a key this space revoked (${kid}). An operator can re-sign the space to vouch for it.` };
+    }
+    const k = keys.byKid.get(kid);
+    if (!k) {
+      return {
+        valid: false, code: "unknown_key", kid, signature,
+        reason: `signed with a key this server doesn't hold (${kid}): it was lost or rotated out. An operator can re-sign the space to recover.`,
+      };
+    }
+    if ((await hmacHex(k.key, this.canonical(e))) === sig) return { valid: true, code: k.state === "current" ? "current" : "previous", kid, signature };
+    return { valid: false, code: "tampered", kid, signature, reason: "the memory changed after it was signed" };
+  }
+
   async verify(id: string) {
     this.init();
     const e = this.get(id);
-    if (!e) return { id, valid: false, reason: "unknown entry" };
-    if (!this.env.TRUST_SIGNING_KEY) return { id, valid: false, reason: NO_KEY, signature: e.signature ?? null };
-    const [kid, sig] = (e.signature ?? "").split(":");
-    if (!sig) return { id, valid: false, reason: e.signature ? "signed before signatures carried a key id; it is re-signed on its next change" : "not signed", signature: e.signature ?? null };
-    const keys = [this.env.TRUST_SIGNING_KEY, this.env.TRUST_SIGNING_KEY_PREVIOUS].filter((k): k is string => !!k);
-    for (const key of keys) {
-      if ((await keyId(key)) !== kid) continue;
-      const valid = (await this.hmac(key, e)) === sig;
-      return { id, valid, kid, signature: e.signature, ...(valid ? {} : { reason: "the memory changed after it was signed" }) };
+    if (!e) return { id, valid: false, code: "unknown_entry", reason: "unknown entry" };
+    const { code, ...r } = await this.check(e);
+    // A valid signature's code only says which held key made it; keep the answer as it was.
+    return { id, ...r, ...(r.valid ? {} : { code }) };
+  }
+
+  /**
+   * Re-sign this scope's memories under the current key, after a rotation or a lost key (operator only).
+   * - Signed with a previous key (the space's, or the server key before keyrings): re-signed, so
+   *   that key can then be dropped.
+   * - Signed with an unknown or revoked key, before key ids, or not at all: re-signed only with `acceptUnverified`,
+   *   because nothing can show they weren't changed meanwhile. Each one's history records who vouched
+   *   for it and why.
+   * - Tampered (changed after a held key signed it): never re-signed, only listed for review.
+   */
+  async resignAll(actor: string, acceptUnverified: boolean) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const keys = await this.keys(true);
+    if (!keys.current) throw new Error(keys.missing ?? NO_KEY);
+    const ids = (sql.exec(`SELECT id FROM entries ORDER BY rowid`).toArray() as any[]).map((r) => r.id as string);
+    const out = { resigned: [] as string[], vouched: [] as string[], skipped: [] as { id: string; code: string }[], tampered: [] as string[], current: 0 };
+    for (const id of ids) {
+      const e = this.get(id);
+      if (!e) continue;
+      const { code } = await this.check(e);
+      if (code === "current") { out.current++; continue; }
+      if (code === "tampered") { out.tampered.push(id); continue; }
+      if (code === "previous") { await this.resign(id); out.resigned.push(id); continue; }
+      if (!acceptUnverified) { out.skipped.push({ id, code }); continue; }
+      // Vouching for a memory nothing can verify is a new attestation: record it as a version.
+      const row = sql.exec(`SELECT version, status, body FROM entries WHERE id = ?`, id).toArray()[0] as any;
+      const v = Number(row.version) + 1;
+      const now = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(`UPDATE entries SET version = ?, updated_at = ? WHERE id = ?`, v, now, id);
+        sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, row.status, row.body, actor, `re-signed under the current key by ${actor}: its signature could not be checked (${code})`, now);
+      });
+      await this.resign(id);
+      out.vouched.push(id);
     }
-    return { id, valid: false, kid, signature: e.signature, reason: `signed with a key this server doesn't hold (${kid})` };
+    return out;
   }
 
   // ---------- conflicts ----------
@@ -479,9 +576,27 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { conflict: cid, decision, kept: keep, retracted: drop };
   }
 
-  async conflicts() {
+  /** Conflicts, oldest first, one page at a time: `after` is the previous page's `next`. */
+  async conflicts(after: string | null = null, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM conflicts ORDER BY at`).toArray();
+    return this.byTime("conflicts", after, limit);
+  }
+
+  // One page of a table keyed by (at, id), oldest first. The cursor is "<at>:<id>" of the last row.
+  private byTime(table: "conflicts" | "reviews", after: string | null, limit: number) {
+    const [at, id] = splitCursor(after);
+    const rows = this.ctx.storage.sql.exec(`SELECT * FROM ${table} WHERE at > ? OR (at = ? AND id > ?) ORDER BY at, id LIMIT ?`, at, at, id, limit + 1).toArray() as any[];
+    return pageOf(rows, limit, (r) => `${r.at}:${r.id}`);
+  }
+
+  // Rows of a table newest first with at < before: the newest `limit`, plus every further row with
+  // the same time as the last of them, so a page boundary never splits rows written in the same
+  // millisecond (a rollback stamps all its versions with one time).
+  private newest(table: string, where: string, before: number, limit: number) {
+    const w = where ? `${where} AND` : "";
+    return this.ctx.storage.sql
+      .exec(`SELECT * FROM ${table} WHERE ${w} at < ?1 AND at >= IFNULL((SELECT at FROM ${table} WHERE ${w} at < ?1 ORDER BY at DESC LIMIT 1 OFFSET ?2), 0) ORDER BY at DESC`, before, limit - 1)
+      .toArray() as any[];
   }
 
   // ---------- staleness ----------
@@ -519,12 +634,15 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // ---------- export ----------
   // OKF-style bundle: one Markdown file per entry with YAML front matter, plus log.md.
-  async exportBundle(scopeLabel: string) {
+  // One page of memories at a time: `after` is the previous page's `next`. log.md holds the
+  // versions of this page's memories, and index.md lists them.
+  async exportBundle(scopeLabel: string, after: string | null = null, limit = PAGE_MAX) {
     this.init();
     const sql = this.ctx.storage.sql;
     const y = (v: unknown) => JSON.stringify(v ?? null);
     const files: { path: string; content: string }[] = [];
-    for (const r of sql.exec(`SELECT id FROM entries ORDER BY created_at`).toArray() as any[]) {
+    const { items: page, next } = this.entryPage(after, limit);
+    for (const r of page) {
       const e = this.get(r.id)!;
       const sig = (e.signature ?? "").split(":");
       const fm = [
@@ -558,12 +676,21 @@ export class Scope extends DurableObject<ScopeEnv> {
       ].join("\n");
       files.push({ path: `entries/${e.id}.md`, content: fm });
     }
-    const log = (sql.exec(`SELECT * FROM entry_versions ORDER BY at, id, version`).toArray() as any[])
+    const log = (sql.exec(`SELECT * FROM entry_versions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY at, id, version`, JSON.stringify(page.map((r) => r.id))).toArray() as any[])
       .map((v) => `- ${new Date(v.at).toISOString()} ${v.id} v${v.version} ${v.status}: ${v.note} (${v.actor})`)
       .join("\n");
     files.push({ path: "log.md", content: `# ${scopeLabel} memory log\n\n${log}\n` });
     files.push({ path: "index.md", content: `---\ntype: index\ntitle: ${y(scopeLabel)}\n---\n\n${files.filter((f) => f.path.startsWith("entries/")).map((f) => `- [${f.path}](${f.path})`).join("\n")}\n` });
-    return { format: "okf-style bundle (OKF v0.2 fields where they map)", files };
+    return { format: "okf-style bundle (OKF v0.2 fields where they map)", files, next };
+  }
+
+  // A page of memory ids, oldest first, keyed by (created_at, id): the cursor is "<created_at>:<id>".
+  private entryPage(after: string | null, limit: number) {
+    const [at, id] = splitCursor(after);
+    const rows = this.ctx.storage.sql
+      .exec(`SELECT id, created_at FROM entries WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at, id LIMIT ?`, at, at, id, limit + 1)
+      .toArray() as any[];
+    return pageOf(rows, limit, (r) => `${r.created_at}:${r.id}`);
   }
 
   /**
@@ -574,20 +701,13 @@ export class Scope extends DurableObject<ScopeEnv> {
   async exportPage(after: string | null, limit: number) {
     this.init();
     const sql = this.ctx.storage.sql;
-    const cut = after ? after.indexOf(":") : -1;
-    const at = cut > 0 ? Number(after!.slice(0, cut)) : -1;
-    const from = cut > 0 ? after!.slice(cut + 1) : "";
-    const ids = sql
-      .exec(`SELECT id, created_at FROM entries WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at, id LIMIT ?`, at, at, from, limit + 1)
-      .toArray() as any[];
-    const page = ids.slice(0, limit);
+    const { items: page, next } = this.entryPage(after, limit);
     const entries = page.map((r) => ({
       ...this.get(r.id)!,
       versions: sql.exec(`SELECT version, status, body, actor, note, at FROM entry_versions WHERE id = ? ORDER BY version`, r.id).toArray(),
       recalls: sql.exec(`SELECT session, step, rank, version, at FROM receipts WHERE entry = ? ORDER BY n`, r.id).toArray(),
     }));
-    const last = page[page.length - 1];
-    return { entries, next: ids.length > limit && last ? `${last.created_at}:${last.id}` : null };
+    return { entries, next };
   }
 
   private setStatus(ids: string[], status: Status, actor: string, note: string) {
@@ -708,6 +828,37 @@ export class Scope extends DurableObject<ScopeEnv> {
     return this.get(id);
   }
 
+  /**
+   * Retention, opt-in per space (the operator sets a policy; with none, nothing is ever pruned).
+   * Deletes, older than the given number of days: recall receipts, judgment records, and the
+   * in-between versions of a memory. A memory's first version (who wrote it, from what) and its
+   * current version are custody records and always stay, as do the memories themselves, their
+   * sources, parents, conflicts and tombstones. At most `batch` rows per kind per call, so a large
+   * backlog is pruned over several calls; `more` says whether one may remain.
+   */
+  async prune(policy: { receipts_days?: number; relations_days?: number; versions_days?: number }, batch = 5000) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const cutoff = (days?: number) => (days && days > 0 ? now - days * 86_400_000 : null);
+    const out = { receipts: 0, relations: 0, versions: 0, more: false };
+    this.ctx.storage.transactionSync(() => {
+      const r = cutoff(policy.receipts_days);
+      if (r !== null) out.receipts = sql.exec(`DELETE FROM receipts WHERE n IN (SELECT n FROM receipts WHERE at < ? LIMIT ?) RETURNING 1`, r, batch).toArray().length;
+      const j = cutoff(policy.relations_days);
+      if (j !== null) out.relations = sql.exec(`DELETE FROM relations WHERE n IN (SELECT n FROM relations WHERE at < ? LIMIT ?) RETURNING 1`, j, batch).toArray().length;
+      const v = cutoff(policy.versions_days);
+      if (v !== null) {
+        out.versions = sql.exec(
+          `DELETE FROM entry_versions WHERE rowid IN (SELECT v.rowid FROM entry_versions v JOIN entries e ON e.id = v.id WHERE v.at < ? AND v.version > 1 AND v.version < e.version LIMIT ?) RETURNING 1`,
+          v, batch,
+        ).toArray().length;
+      }
+    });
+    out.more = out.receipts >= batch || out.relations >= batch || out.versions >= batch;
+    return out;
+  }
+
   /** Stored memories in this scope, whatever their status: one COUNT(*), nothing read into memory. */
   async count(): Promise<number> {
     this.init();
@@ -782,44 +933,74 @@ export class Scope extends DurableObject<ScopeEnv> {
     return erased ? [{ id, version: null, status: "erased", body: null, actor: erased.actor, note: `erased (${erased.count} ${erased.count === 1 ? "memory" : "memories"} in this scope)`, at: erased.at }] : rows;
   }
 
-  /** What happened to this scope's memories, as events, newest first. */
-  async activity(limit: number) {
+  /**
+   * What happened to this scope's memories, as events, newest first: those before `before` (a
+   * time), at most `limit` of them plus any more from the same millisecond as the last one.
+   */
+  async activity(limit: number, before = Number.MAX_SAFE_INTEGER) {
     this.init();
-    const sql = this.ctx.storage.sql;
-    const rows = (q: string, ...a: any[]) => sql.exec(q, ...a).toArray() as any[];
-    const title = new Map(rows(`SELECT id, title, origin_agent, origin_session FROM entries`).map((r) => [r.id, r]));
+    const rows = (table: string, where = "") => this.newest(table, where, before, limit);
+    const raw = {
+      versions: rows("entry_versions"),
+      receipts: rows("receipts"),
+      relations: rows("relations", "action IS NOT NULL"),
+      corroborations: rows("corroborations"),
+      unsure: rows("unsure"),
+      tombstones: rows("tombstones"),
+      conflicts: rows("conflicts"),
+    };
+    // Titles only for the memories these events name, not every memory in the scope.
+    const ids = new Set<string>();
+    for (const v of raw.versions) ids.add(v.id);
+    for (const r of [...raw.receipts, ...raw.corroborations]) ids.add(r.entry);
+    for (const r of raw.relations) ids.add(r.a), ids.add(r.b);
+    for (const u of raw.unsure) ids.add(u.entry), ids.add(u.other);
+    for (const c of raw.conflicts) ids.add(c.a), ids.add(c.b);
+    const title = new Map(
+      (this.ctx.storage.sql.exec(`SELECT id, title, origin_agent, origin_session FROM entries WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify([...ids])).toArray() as any[]).map((r) => [r.id, r]),
+    );
     const t = (id: string) => title.get(id)?.title ?? id;
     const out: any[] = [];
-    for (const v of rows(`SELECT * FROM entry_versions ORDER BY at DESC LIMIT ?`, limit)) {
+    for (const v of raw.versions) {
       const e = title.get(v.id);
       if (v.version === 1) out.push({ at: v.at, kind: "write", entry: v.id, title: t(v.id), actor: e?.origin_agent ?? v.actor, session: e?.origin_session, detail: v.note });
       else out.push({ at: v.at, kind: "status", entry: v.id, title: t(v.id), status: v.status, actor: v.actor, detail: v.note });
     }
-    for (const r of rows(`SELECT * FROM receipts ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: r.at, kind: "recall", entry: r.entry, title: t(r.entry), session: r.session, rank: r.rank });
-    for (const r of rows(`SELECT * FROM relations WHERE action IS NOT NULL ORDER BY n DESC LIMIT ?`, limit)) {
+    for (const r of raw.receipts) out.push({ at: r.at, kind: "recall", entry: r.entry, title: t(r.entry), session: r.session, rank: r.rank });
+    for (const r of raw.relations) {
       out.push({ at: r.at, kind: "judged", entry: r.a, other: r.b, title: t(r.a), otherTitle: t(r.b), relation: r.relation, confidence: r.confidence, judge: r.judge, action: r.action });
     }
-    for (const c of rows(`SELECT * FROM corroborations ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence });
-    for (const u of rows(`SELECT * FROM unsure ORDER BY at DESC LIMIT ?`, limit)) {
+    for (const c of raw.corroborations) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence });
+    for (const u of raw.unsure) {
       out.push({ at: u.at, kind: "unsure", entry: u.entry, other: u.other, title: t(u.entry), otherTitle: t(u.other), relation: u.first_rel, confidence: u.first_conf, judge: u.first_judge, second: u.second_rel ? { relation: u.second_rel, confidence: u.second_conf, judge: u.second_judge } : null, status: u.status, decision: u.decision });
     }
-    for (const t of rows(`SELECT * FROM tombstones ORDER BY n DESC LIMIT ?`, limit)) out.push({ at: t.at, kind: "erased", actor: t.actor, count: t.count, detail: `${t.count} ${t.count === 1 ? "memory" : "memories"} erased` });
-    for (const c of rows(`SELECT * FROM conflicts ORDER BY at DESC LIMIT ?`, limit)) out.push({ at: c.at, kind: "conflict", entry: c.a, other: c.b, title: t(c.a), otherTitle: t(c.b), detail: c.reason, status: c.status, resolution: c.resolution });
-    return out.sort((a, b) => b.at - a.at).slice(0, limit);
+    for (const x of raw.tombstones) out.push({ at: x.at, kind: "erased", actor: x.actor, count: x.count, detail: `${x.count} ${x.count === 1 ? "memory" : "memories"} erased` });
+    for (const c of raw.conflicts) out.push({ at: c.at, kind: "conflict", entry: c.a, other: c.b, title: t(c.a), otherTitle: t(c.b), detail: c.reason, status: c.status, resolution: c.resolution });
+    return newestPage(out, limit);
   }
 
-  async graph() {
+  /**
+   * One page of the scope's graph: memories oldest first (`after` is the previous page's `next`),
+   * with the sources, parents, receipts, judgments and conflicts that belong to them. An edge
+   * belongs to the page of its first memory, so paging through gives each edge once. Promotion
+   * reviews come with the first page; the reviews route pages through all of them.
+   */
+  async graph(after: string | null = null, limit = PAGE_MAX) {
     this.init();
     const sql = this.ctx.storage.sql;
+    const { items: page, next } = this.entryPage(after, limit);
+    const ids = JSON.stringify(page.map((r) => r.id));
+    const mine = `(SELECT value FROM json_each(?))`;
     return {
-      entries: (sql.exec(`SELECT id FROM entries ORDER BY created_at`).toArray() as any[]).map((r) => this.get(r.id)),
-      sources: sql.exec(`SELECT * FROM sources`).toArray(),
-      entrySources: sql.exec(`SELECT * FROM entry_sources`).toArray(),
-      parents: sql.exec(`SELECT * FROM entry_parents`).toArray(),
-      receipts: sql.exec(`SELECT entry, session, MIN(step) AS step, MIN(at) AS first_at, COUNT(*) AS times FROM receipts GROUP BY entry, session`).toArray(),
-      reviews: sql.exec(`SELECT * FROM reviews ORDER BY at`).toArray(),
-      conflicts: sql.exec(`SELECT * FROM conflicts ORDER BY at`).toArray(),
-      relations: sql.exec(`SELECT * FROM relations WHERE action IS NOT NULL ORDER BY n`).toArray(),
+      entries: page.map((r) => this.get(r.id)),
+      sources: sql.exec(`SELECT * FROM sources WHERE id IN (SELECT source FROM entry_sources WHERE entry IN ${mine})`, ids).toArray(),
+      entrySources: sql.exec(`SELECT * FROM entry_sources WHERE entry IN ${mine}`, ids).toArray(),
+      parents: sql.exec(`SELECT * FROM entry_parents WHERE entry IN ${mine}`, ids).toArray(),
+      receipts: sql.exec(`SELECT entry, session, MIN(step) AS step, MIN(at) AS first_at, COUNT(*) AS times FROM receipts WHERE entry IN ${mine} GROUP BY entry, session`, ids).toArray(),
+      reviews: after ? [] : this.byTime("reviews", null, limit).items,
+      conflicts: sql.exec(`SELECT * FROM conflicts WHERE a IN ${mine} ORDER BY at`, ids).toArray(),
+      relations: sql.exec(`SELECT * FROM relations WHERE action IS NOT NULL AND a IN ${mine} ORDER BY n`, ids).toArray(),
+      next,
     };
   }
 
@@ -860,9 +1041,10 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { review: { ...r, status: "approved", reviewer, entry: entry.id, original: "[withheld after approval]" }, entry };
   }
 
-  async reviews() {
+  /** Promotion reviews, oldest first, one page at a time: `after` is the previous page's `next`. */
+  async reviews(after: string | null = null, limit = PAGE_MAX) {
     this.init();
-    return this.ctx.storage.sql.exec(`SELECT * FROM reviews ORDER BY at`).toArray();
+    return this.byTime("reviews", after, limit);
   }
 
   async alarm() {
