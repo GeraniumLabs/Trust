@@ -487,6 +487,47 @@ await test("relate: an agent's contradiction opens a review; bad input is refuse
   assert.equal(bad.status, 400);
 });
 
+await test("agents retract or retire only their own memories; anyone else's is flagged for review", async () => {
+  const d = (await api("POST", "/demo")).data;
+  const at = (p) => `/demo/${d.demo}${p}`;
+  const start = async (agent) => (await api("POST", at("/sessions"), { scope: "contoso", agent, supervisor: "Casey" }, d.adminToken)).data;
+  const A = await start("author"), B = await start("other");
+  const write = async (s, title, body) => (await api("POST", at("/remember"), { title, body, sources: [{ uri: `notes/${title.length}.md`, hash: "h" }] }, s.token)).data;
+  const status = async (id) => (await api("GET", at(`/why/contoso/${id}`), undefined, d.adminToken)).data.entry.status;
+  const m1 = await write(A, "Office plants are watered on Mondays", "The facilities team waters the office plants every Monday morning.");
+  const m2 = await write(B, "Parking permits renew in March", "Staff parking permits must be renewed each March at reception.");
+  const m3 = await write(A, "The wifi password rotates quarterly", "IT rotates the guest wifi password at the start of every quarter.");
+  const m4 = await write(A, "Badge photos are taken on Thursdays", "Security takes new badge photos on Thursday afternoons only.");
+
+  // retract: someone else's memory is flagged, not retracted.
+  const r1 = await api("POST", at("/retract"), { entry: m1.id, reason: "looks wrong" }, B.token);
+  assert.equal(r1.status, 200);
+  assert.deepEqual(r1.data.retracted, []);
+  assert.equal(r1.data.flagged.entry, m1.id);
+  assert.equal(await status(m1.id), "contested", "goes to review, still recallable");
+  assert.equal((await api("POST", at(`/conflicts/${r1.data.flagged.conflict}`), { scope: "contoso", decision: "keep_b" }, d.adminToken)).status, 400, "one memory: keep_b means nothing");
+  assert.deepEqual((await api("POST", at(`/conflicts/${r1.data.flagged.conflict}`), { scope: "contoso", decision: "keep_a", reviewer: "Jordan" }, d.adminToken)).data.kept, [m1.id]);
+  assert.equal(await status(m1.id), "active", "the admin kept it");
+  const r2 = (await api("POST", at("/retract"), { entry: m1.id, reason: "still wrong" }, B.token)).data;
+  await api("POST", at(`/conflicts/${r2.flagged.conflict}`), { scope: "contoso", decision: "retract_both", reviewer: "Jordan" }, d.adminToken);
+  assert.equal(await status(m1.id), "retracted", "the admin accepted the retraction");
+  assert.equal((await api("POST", at("/retract"), { entry: "c-999", reason: "x" }, B.token)).status, 404);
+
+  // relate supersedes / duplicate on someone else's memory: flagged; the agent's own stays as it was.
+  const sup = (await api("POST", at("/relate"), { entry: m2.id, other: m3.id, relation: "supersedes", note: "newer" }, B.token)).data;
+  assert.equal(sup.action, "flagged");
+  assert.equal(sup.other.status, "contested");
+  assert.equal(sup.entry.status, "active", "only the memory it's about is contested");
+  const dup = (await api("POST", at("/relate"), { entry: m4.id, other: m2.id, relation: "duplicate", note: "same" }, B.token)).data;
+  assert.equal(dup.action, "flagged");
+  assert.equal(dup.entry.status, "contested");
+  assert.equal(dup.other.status, "active");
+  assert.equal((dup.other.corroborations ?? []).length, 0, "nothing merged");
+
+  // Its own memory, it retracts directly.
+  assert.deepEqual((await api("POST", at("/retract"), { entry: m2.id, reason: "mine, outdated" }, B.token)).data.retracted, [m2.id]);
+});
+
 await test("the judge endpoint scores a pair without storing it", async () => {
   const out = (await post("/judge", { newer: { title: "Logs kept 90 days", body: "Application logs are retained for 90 days." }, older: [{ title: "Logs kept 30 days", body: "Application logs are retained for 30 days." }] })).data;
   assert.equal(out.length, 1);
