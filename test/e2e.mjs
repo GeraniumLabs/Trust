@@ -1200,6 +1200,22 @@ await test("promote strips client names like C++ Corp and Acme.io, literally", a
     assert.equal((await api("POST", `/spaces/${space}/promote`, { scope: "does-not-exist", entry: "e-1" }, spaceAdmin)).status, 404, "promote");
   });
 
+  await test("junk tokens use up no operations and take at most one audit row a minute", async () => {
+    const d = (await api("POST", "/demo")).data;
+    const info = async () => (await api("GET", `/demo/${d.demo}`, undefined, d.adminToken)).data;
+    const before = await info();
+    assert.equal(typeof before.ops, "number");
+    assert.equal(before.op_limit, 3000);
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await api("POST", `/demo/${d.demo}/recall`, { query: "x" }, `junk-${i}`)).status, 401, "unknown token");
+      assert.equal((await api("GET", `/demo/${d.demo}/graph`)).status, 401, "no token");
+    }
+    const after = await info();
+    assert.equal(after.ops, before.ops + 1, "only the admin's own GET counted");
+    assert.equal(after.refused_tokens.count - before.refused_tokens.count, 5, "every refused token is counted");
+    assert.ok(after.refused_tokens.audit_rows - before.refused_tokens.audit_rows <= 1, "but they took at most one audit row");
+  });
+
   await test("deleting a space needs confirmation and removes everything", async () => {
     assert.equal((await api("DELETE", `/spaces/${space}`, undefined, spaceAdmin)).status, 400, "no confirm");
     assert.equal((await api("DELETE", `/spaces/${space}?confirm=${space}`, undefined, sess.token)).status, 403, "agents can't");

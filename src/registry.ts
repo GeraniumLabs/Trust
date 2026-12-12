@@ -13,6 +13,7 @@ export interface RegistryEnv extends KeyEnv {
 
 const DEMO_TTL_MS = 60 * 60 * 1000; // throwaway demos expire after an hour
 const OP_LIMIT = 3000; // per-demo cap so a public demo can't be abused
+const DENIED_LOG_EVERY_MS = 60_000; // at most one audit row a minute for refused tokens
 const AGENT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 // Tokens are random 256-bit values. Only their SHA-256 hash is stored, so a copy of the database
@@ -235,12 +236,26 @@ export class Registry extends DurableObject<RegistryEnv> {
     const sql = this.ctx.storage.sql;
     const row = sql.exec(`SELECT * FROM tokens WHERE hash = ?`, await hashToken(token)).toArray()[0] as any;
     if (!row || row.revoked_at || (row.expires_at && Number(row.expires_at) < Date.now())) {
-      this.log("unknown", "authenticate", "", "denied", row ? (row.revoked_at ? "revoked token" : "expired token") : "unknown token");
+      this.logDeniedToken(row ? (row.revoked_at ? "revoked token" : "expired token") : "unknown token");
       return null;
     }
     if (row.kind === "admin") return { kind: "admin" };
     const session = sql.exec(`SELECT * FROM sessions WHERE id = ?`, row.session).toArray()[0] as unknown as SessionInfo | undefined;
     return session ? { kind: "agent", session } : null;
+  }
+
+  // A refused token is counted every time but written to the audit at most once a minute, with how
+  // many more came since the last row, so junk tokens can't grow the audit table without limit.
+  private logDeniedToken(reason: string) {
+    const sql = this.ctx.storage.sql;
+    const meta = (k: string) => Number((sql.exec(`SELECT v FROM meta WHERE k = ?`, k).toArray()[0] as any)?.v ?? 0);
+    const n = this.next("denied_tokens");
+    const now = Date.now();
+    if (now - meta("denied_logged_at") < DENIED_LOG_EVERY_MS) return;
+    const more = n - meta("denied_logged_n") - 1;
+    this.log("unknown", "authenticate", "", "denied", more > 0 ? `${reason} (and ${more} more refused since the last row)` : reason);
+    sql.exec(`INSERT OR REPLACE INTO meta VALUES ('denied_logged_at', ?)`, String(now));
+    sql.exec(`INSERT OR REPLACE INTO meta VALUES ('denied_logged_n', ?)`, String(n));
   }
 
   // Ends a session and revokes its token. Its memories stay; it can't act again.
@@ -275,7 +290,13 @@ export class Registry extends DurableObject<RegistryEnv> {
   async info() {
     this.init();
     const meta = (k: string) => (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = ?`, k).toArray()[0] as any)?.v ?? null;
-    return { name: meta("name"), persistent: meta("persistent") === "1", created_at: Number(meta("created_at")), scopes: await this.scopes() };
+    const audited = this.ctx.storage.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE action = 'authenticate'`).one().n as number;
+    return {
+      name: meta("name"), persistent: meta("persistent") === "1", created_at: Number(meta("created_at")), scopes: await this.scopes(),
+      // Authenticated operations so far (a demo stops at OP_LIMIT), and refused tokens: how many, and how many audit rows they took.
+      ops: Number(meta("ops") ?? 0), ...(meta("persistent") === "1" ? {} : { op_limit: OP_LIMIT }),
+      refused_tokens: { count: Number(meta("denied_tokens") ?? 0), audit_rows: audited },
+    };
   }
 
   // Deletes the space's registry (sessions, tokens, walls, audit). The caller deletes each scope's
