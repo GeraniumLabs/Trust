@@ -679,6 +679,11 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         case "reverify": {
           { const denied = needAdmin(); if (denied) return denied; }
           { const bad = requireScope(body.scope); if (bad) return bad; }
+          // Only a stale memory can be re-verified: quarantined, retracted, superseded or contested
+          // ones have their own way back (rollback, conflicts), and an active one needs nothing.
+          const entry = typeof body.entry === "string" ? await scopeStub(body.scope).getEntry(body.entry) : null;
+          if (!entry) return fail("Unknown entry", 404);
+          if (entry.status !== "stale") return fail(`Only a stale memory can be re-verified; this one is ${entry.status}.`, 409);
           return json(await scopeStub(body.scope).reverify(body.entry, body.reviewer ?? "reviewer", body.sources ?? []));
         }
 
