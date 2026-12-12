@@ -137,7 +137,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | POST | `changes` | admin | Record a merged change for a session |
 | POST | `retract` | agent | Retract a memory its own session wrote, with a reason (stays in history). Asking to retract another session's memory opens a conflict on it instead (`flagged`): it goes to contested until an admin decides with `keep_a` or `retract_both` |
 | POST | `source-changed` | admin | A cited source moved to a new version: flag what it taught as stale, transitively |
-| POST | `reverify` | admin | Clear a stale flag after checking the memory against the new source version |
+| POST | `reverify` | admin | Clear a stale flag after checking the memory against the new source version. Only a `stale` memory: any other status is 409, an unknown entry 404 |
 | GET / POST | `conflicts/:scope` / `conflicts/:id` | admin | List conflicts (paged list, `?after=&limit=`), or resolve one: `keep_a`, `keep_b`, `keep_both`, `retract_both` |
 | GET | `verify/:scope/:id` | either | Check a memory's signature over its content, origin, sources, kind, status and trust (`valid`, `kid`, and a `reason` when not valid) |
 | GET | `export/:scope?after=&limit=` | admin | The scope as an OKF-style bundle, up to 500 memories a page (default 500), oldest first: one Markdown file per memory, plus `log.md` and `index.md` for that page. `next` is the cursor for `after`, `null` on the last page |
