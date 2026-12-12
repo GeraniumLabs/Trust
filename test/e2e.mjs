@@ -239,6 +239,23 @@ await test("when a source changes, what it taught is flagged stale, transitively
   assert.equal((await get(`/verify/northwind/${e1.id}`)).data.valid, true, "re-signed after re-verification");
 });
 
+await test("reverify only clears a stale flag: other statuses are 409, unknown entries 404", async () => {
+  const again = await post("/reverify", { scope: "northwind", entry: e1.id, reviewer: "Avery" });
+  assert.equal(again.status, 409, "already active");
+  assert.equal((await post("/reverify", { scope: "northwind", entry: "e-does-not-exist", reviewer: "Avery" })).status, 404, "unknown id");
+  assert.equal((await post("/reverify", { scope: "northwind", reviewer: "Avery" })).status, 404, "no entry");
+  // A retracted memory stays retracted (in a demo of its own, so the shared demo's sessions are untouched).
+  const d = (await api("POST", "/demo")).data;
+  const at = (p) => `/demo/${d.demo}${p}`;
+  const s = (await api("POST", at("/sessions"), { scope: "northwind", agent: "rv-check", supervisor: "Avery" }, d.adminToken)).data;
+  const m = (await api("POST", at("/remember"), { title: "Reverify guard check", body: "A memory to retract for the reverify guard test.", sources: [{ uri: "rv/guard.md", hash: "g1" }] }, s.token)).data;
+  assert.equal((await api("POST", at("/retract"), { entry: m.id, reason: "test" }, s.token)).status, 200);
+  const r = await api("POST", at("/reverify"), { scope: "northwind", entry: m.id, reviewer: "Avery" }, d.adminToken);
+  assert.equal(r.status, 409);
+  assert.match(r.data.error, /retracted/);
+  assert.equal((await api("GET", at(`/why/northwind/${m.id}`), undefined, d.adminToken)).data.entry.status, "retracted");
+});
+
 await test("export produces an OKF-style bundle", async () => {
   const b = (await get("/export/northwind")).data;
   const f = b.files.find((x) => x.path === `entries/${e1.id}.md`);

@@ -270,7 +270,6 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
         const name = body.name ? String(body.name).slice(0, 120) : undefined;
         const { adminToken } = await reg.setup(defs, { persistent: true, name, owner: user ?? undefined });
-        for (const d of defs) await (env.SCOPE.get(env.SCOPE.idFromName(`${id}:${d.id}`)) as unknown as Scope).setPersistent();
         if (user) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${user.id}`)) as unknown as Registry).own(id, name ?? "");
         return json({ space: id, persistent: true, scopes: defs, adminToken });
       }
@@ -447,9 +446,12 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         if (req.method === "DELETE") {
           if (body.confirm !== demo && url.searchParams.get("confirm") !== demo) return fail(`Deleting a space can't be undone. Repeat its id as confirm=${demo}.`, 400);
           const owner = await reg.owner();
-          const ids = await reg.destroy();
-          if (owner) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${owner.id}`)) as unknown as Registry).disown(demo);
+          // Scopes first, then the registry: if this fails partway, the space still exists and the
+          // delete can be repeated, instead of leaving scope data that nothing can reach.
+          const ids = spaceScopes.map((d) => d.id);
           for (const sid of ids) await scopeStub(sid).destroy();
+          await reg.destroy();
+          if (owner) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${owner.id}`)) as unknown as Registry).disown(demo);
           return json({ deleted: demo, scopes: ids });
         }
         return fail("Not found", 404);
@@ -481,7 +483,6 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           const def = validScope(body);
           if (def.kind === "precedent" && precedent) return fail("this space already has a precedent scope", 400);
           await reg.addScope(def);
-          if ((await reg.info()).persistent) await scopeStub(def.id).setPersistent();
           return json(def);
         }
 
@@ -678,6 +679,11 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         case "reverify": {
           { const denied = needAdmin(); if (denied) return denied; }
           { const bad = requireScope(body.scope); if (bad) return bad; }
+          // Only a stale memory can be re-verified: quarantined, retracted, superseded or contested
+          // ones have their own way back (rollback, conflicts), and an active one needs nothing.
+          const entry = typeof body.entry === "string" ? await scopeStub(body.scope).getEntry(body.entry) : null;
+          if (!entry) return fail("Unknown entry", 404);
+          if (entry.status !== "stale") return fail(`Only a stale memory can be re-verified; this one is ${entry.status}.`, 409);
           return json(await scopeStub(body.scope).reverify(body.entry, body.reviewer ?? "reviewer", body.sources ?? []));
         }
 
