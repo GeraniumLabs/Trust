@@ -452,6 +452,24 @@ export class Registry extends DurableObject<RegistryEnv> {
     };
   }
 
+  // ---------- judge choice (per space) ----------
+  // The name of the judge profile the operator chose for this space (TRUST_JUDGE_PROFILES), or
+  // "default" for the server's own judge settings. The Worker checks the name exists.
+
+  async judgeProfile(): Promise<string> {
+    this.init();
+    return ((this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = 'judge_profile'`).toArray()[0] as any)?.v as string) ?? "default";
+  }
+
+  async setJudgeProfile(profile: string, actor: string) {
+    this.init();
+    const sql = this.ctx.storage.sql;
+    if (profile === "default") sql.exec(`DELETE FROM meta WHERE k = 'judge_profile'`);
+    else sql.exec(`INSERT INTO meta VALUES ('judge_profile', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, profile);
+    this.log(actor, "set_judge", "", "ok", profile);
+    return profile;
+  }
+
   /**
    * Set some of the space's quotas (the operator's control plane, e.g. from a plan or a spend cap).
    * Each value is a whole number above 0, or null or 0 to remove that limit. Keys left out stay.

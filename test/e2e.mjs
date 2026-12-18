@@ -625,6 +625,30 @@ await test("API and MCP responses carry X-Request-Id, keeping a caller's own", a
   assert.equal((await fetch(`${BASE}/`)).headers.get("x-request-id"), null, "static pages aren't logged");
 });
 
+// ---------- judge choice: the operator picks a judge per space, judge-config discloses egress ----------
+await test("the operator chooses a space's judge; judge-config shows it and where memory text goes", async () => {
+  const made = (await op("POST", "/spaces", { scopes: [{ id: "proj", kind: "project" }] })).data;
+  const sp = made.space;
+  const cfg = async () => (await api("GET", `/spaces/${sp}/judge-config`, undefined, made.adminToken)).data;
+  const before = await cfg();
+  assert.equal(before.profile, "default");
+  assert.deepEqual(before.egress.judge, { where: "none" }, "CI runs the heuristic: nothing leaves the Worker");
+  assert.ok(before.profiles.includes("heuristic") && before.profiles.includes("workers-ai"));
+  const pub = await fetch(`${BASE}/api/spaces/${sp}/judge`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${made.adminToken}` }, body: JSON.stringify({ profile: "heuristic" }) });
+  assert.equal(pub.status, 404, "not the space's admin");
+  assert.equal((await op("POST", `/spaces/${sp}/judge`, { profile: "gpt-somewhere" })).status, 400);
+  const set = (await op("POST", `/spaces/${sp}/judge`, { profile: "workers-ai", actor: "plan" })).data;
+  assert.equal(set.profile, "workers-ai");
+  assert.equal(set.requested, "workers-ai");
+  assert.ok(set.warning, "no AI binding offline: the fallback is reported, not hidden");
+  assert.deepEqual(set.egress.judge, { where: "none" }, "egress follows the judge actually used");
+  assert.equal((await cfg()).profile, "workers-ai", "every scope switched");
+  const s = (await api("POST", `/spaces/${sp}/sessions`, { scope: "proj", agent: "a", supervisor: "R" }, made.adminToken)).data;
+  assert.ok((await api("POST", `/spaces/${sp}/remember`, { title: "Uses Postgres", body: "The app stores data in Postgres.", sources: [{ uri: "db.md", hash: "1" }] }, s.token)).data.id, "writes still work");
+  assert.equal((await op("POST", `/spaces/${sp}/judge`, { profile: null })).data.profile, "default");
+  assert.equal((await api("GET", `/spaces/${sp}/judge-config`, undefined, s.token)).status, 403, "agents can't");
+});
+
 // ---------- stats: stored memory count by scope, per space ----------
 {
   const mk = async () => {

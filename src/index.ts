@@ -8,6 +8,7 @@ import type { SourceRef, Derivation } from "./types";
 import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from "./auth";
 import { keks, type KeyEnv } from "./keys";
 import { observed, type ObserveEnv } from "./observe";
+import { isProfile, judgeProfiles, type ProfileEnv } from "./judge";
 import { limitParam, newestPage, PAGE_MAX } from "./page";
 
 export { Registry, Scope };
@@ -334,6 +335,23 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         } catch (err) {
           return fail((err as Error).message, 400);
         }
+      }
+      // POST /api/spaces/:id/judge -> choose the space's memory judge, from the operator's own Worker
+      // only (as erase above): { profile } names a profile from TRUST_JUDGE_PROFILES, "heuristic",
+      // "workers-ai", or "default" (the server's own settings, as before). Every scope of the space
+      // switches at once; GET judge-config shows the choice and where memory text goes.
+      if (parts[1] === "spaces" && parts[3] === "judge" && !parts[4] && req.method === "POST") {
+        if (!via.operator) return fail("Not found", 404);
+        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        if (!(await reg.exists())) return fail("Not found", 404);
+        const profile = body?.profile === null ? "default" : body?.profile;
+        if (typeof profile !== "string" || !isProfile(env as unknown as ProfileEnv, profile)) {
+          return fail(`profile must be one of ${["default", ...Object.keys(judgeProfiles(env as unknown as ProfileEnv).profiles)].join(", ")}`, 400);
+        }
+        await reg.setJudgeProfile(profile, `operator:${String(body.actor || "operator").slice(0, 200)}`);
+        const defs = await reg.scopes();
+        for (const id of [...defs.map((d) => d.id), "judge-scratch"]) await (env.SCOPE.get(env.SCOPE.idFromName(`${parts[2]}:${id}`)) as unknown as Scope).reloadJudge();
+        return json({ space: parts[2], ...(await (env.SCOPE.get(env.SCOPE.idFromName(`${parts[2]}:judge-scratch`)) as unknown as Scope).judgeConfig()) });
       }
       // POST /api/spaces/:id/quotas -> set a space's quotas, from the operator's own Worker only (as
       // erase above): { requests_per_minute, requests_per_month, writes_per_month, recalls_per_month },

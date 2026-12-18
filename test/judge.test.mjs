@@ -192,5 +192,48 @@ await test("resolveJudge validates TRUST_JUDGE_TIMEOUT_MS and SystemOneJudge abo
   }
 });
 
+// ---------- per-space judge profiles ----------
+const serverEnv = {
+  TRUST_JUDGE: "systemone", TRUST_JUDGE_URL: "https://judge.example.com", TRUST_JUDGE_KEY: "server-key",
+  TRUST_JUDGE_SECOND: "systemone", TRUST_JUDGE_SECOND_URL: "https://second.example.com",
+  KEV_EU_KEY: "eu-secret",
+  TRUST_JUDGE_PROFILES: JSON.stringify({
+    "kev-eu": { judge: "systemone", url: "https://kev.example.eu", model: "kev-4b", key_secret: "KEV_EU_KEY", second: "workers-ai" },
+    "Bad Name": { judge: "heuristic" },
+    nourl: { judge: "systemone" },
+  }),
+};
+
+await test("profiles: built-ins always, named ones from TRUST_JUDGE_PROFILES, bad ones reported", async () => {
+  const { profiles, warning } = J.judgeProfiles(serverEnv);
+  assert.deepEqual(Object.keys(profiles).sort(), ["heuristic", "kev-eu", "workers-ai"]);
+  assert.match(warning, /Bad Name/);
+  assert.match(warning, /nourl/);
+  assert.ok(J.isProfile(serverEnv, "default"));
+  assert.ok(!J.isProfile(serverEnv, "nourl"));
+  assert.match(J.judgeProfiles({ TRUST_JUDGE_PROFILES: "{nope" }).warning, /not valid JSON/);
+});
+
+await test("a profile replaces the whole judge setup, second opinion included", async () => {
+  assert.equal(J.envForProfile(serverEnv, "default"), serverEnv, "default is the server's own settings");
+  const h = J.envForProfile(serverEnv, "heuristic");
+  assert.equal(h.TRUST_JUDGE, "heuristic");
+  assert.equal(h.TRUST_JUDGE_URL, undefined);
+  assert.equal(h.TRUST_JUDGE_SECOND, undefined, "the server's off-Cloudflare second opinion isn't inherited");
+  assert.equal(J.makeJudge(h).name, "heuristic");
+  assert.equal(J.makeSecondJudge(h), null);
+  const eu = J.envForProfile(serverEnv, "kev-eu");
+  assert.equal(eu.TRUST_JUDGE_URL, "https://kev.example.eu");
+  assert.equal(eu.TRUST_JUDGE_KEY, "eu-secret", "the key comes from the named secret");
+  assert.equal(eu.TRUST_JUDGE_SECOND, "workers-ai");
+  assert.equal(J.makeJudge(eu).name, "systemone:kev-4b");
+});
+
+await test("egress says where memory text goes", async () => {
+  assert.deepEqual(J.egressOf("heuristic", undefined), { where: "none" });
+  assert.deepEqual(J.egressOf("workers-ai:clef-flash", undefined), { where: "cloudflare", service: "workers-ai" });
+  assert.deepEqual(J.egressOf("systemone:kev-4b", "https://kev.example.eu/v1/systemone"), { where: "external", host: "kev.example.eu" });
+});
+
 server.close();
 console.log(`\n${passed} passed`);

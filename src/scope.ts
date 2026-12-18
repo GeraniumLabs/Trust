@@ -7,7 +7,7 @@ import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status
 import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
 import { migrate, SCOPE_MIGRATIONS } from "./schema";
 import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
-import { isUnsure, makeJudge, makeSecondJudge, resolveJudge, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
+import { egressOf, envForProfile, isUnsure, judgeProfiles, makeJudge, makeSecondJudge, resolveJudge, type ProfileEnv, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TRUST_WEIGHT: Record<TrustTier, number> = { reviewed: 3, sourced: 2, unverified: 1 };
 // Flagged entries are still recalled, but ranked below clean ones and labeled.
@@ -46,13 +46,31 @@ export class Scope extends DurableObject<ScopeEnv> {
   // The space's keyring, unwrapped, for this object's lifetime. reloadKeys() drops it after a rotation.
   private keyCache: Keys | null = null;
 
-  private get judge(): Judge {
-    return (this.judgeImpl ??= makeJudge(this.env));
+  // The judge settings for this scope's space: the profile the operator chose for it
+  // (TRUST_JUDGE_PROFILES), or the server's own. Read from the Registry once per object lifetime;
+  // reloadJudge() drops it when the operator changes the space's judge.
+  private judgeEnvCache: { profile: string; env: JudgeEnv } | null = null;
+
+  private async judgeEnv() {
+    if (this.judgeEnvCache) return this.judgeEnvCache;
+    let profile = "default";
+    if (this.space) profile = (await (this.env.REGISTRY.get(this.env.REGISTRY.idFromName(this.space)) as any).judgeProfile().catch(() => null)) ?? "default";
+    return (this.judgeEnvCache = { profile, env: envForProfile(this.env as unknown as ProfileEnv, profile) });
   }
 
-  private get second(): Judge | null {
-    if (this.secondImpl === undefined) this.secondImpl = makeSecondJudge(this.env);
+  private async judge(): Promise<Judge> {
+    return (this.judgeImpl ??= makeJudge((await this.judgeEnv()).env));
+  }
+
+  private async second(): Promise<Judge | null> {
+    if (this.secondImpl === undefined) this.secondImpl = makeSecondJudge((await this.judgeEnv()).env);
     return this.secondImpl;
+  }
+
+  async reloadJudge() {
+    this.judgeEnvCache = null;
+    this.judgeImpl = null;
+    this.secondImpl = undefined;
   }
 
   private init() {
@@ -143,7 +161,7 @@ export class Scope extends DurableObject<ScopeEnv> {
 
     // Judge the write against its nearest neighbours before storing it.
     const candidates = this.neighbours(`${input.title} ${input.body}`, kind, parents);
-    const judgments = candidates.length ? await this.judge.judge(this.asText({ title: input.title, body: input.body, sources: sources.map((s) => s.uri), kind }), candidates.map((c) => this.asText(c))) : [];
+    const judgments = candidates.length ? await (await this.judge()).judge(this.asText({ title: input.title, body: input.body, sources: sources.map((s) => s.uri), kind }), candidates.map((c) => this.asText(c))) : [];
     const pairs = candidates.map((c, i) => ({ c, j: judgments[i] })).filter((p) => p.j);
     const best = (rel: string, f: (c: Entry) => boolean = () => true) =>
       pairs.filter((p) => p.j.relation === rel && this.clears(p.j, rel) && f(p.c)).sort((a, b) => b.j.confidence - a.j.confidence)[0];
@@ -213,8 +231,9 @@ export class Scope extends DurableObject<ScopeEnv> {
     const unsure = pairs.filter((p) => isUnsure(p.j, this.env)).slice(0, 3);
     if (!unsure.length) return [];
     let seconds: (Judgment | null)[] = unsure.map(() => null);
-    if (this.second) {
-      const out = await this.second.judge(this.asText({ title: input.title, body: input.body, sources: (input.sources ?? []).map((s) => s.uri) }), unsure.map((p) => this.asText(p.c)));
+    const second = await this.second();
+    if (second) {
+      const out = await second.judge(this.asText({ title: input.title, body: input.body, sources: (input.sources ?? []).map((s) => s.uri) }), unsure.map((p) => this.asText(p.c)));
       seconds = unsure.map((_, i) => (out[i] && !out[i].fallback ? out[i] : null)); // a failed second opinion is reported as none
     }
     const sql = this.ctx.storage.sql;
@@ -299,9 +318,18 @@ export class Scope extends DurableObject<ScopeEnv> {
   }
 
   async judgeConfig() {
-    const judge = this.judge.name;
-    const { requested, warning } = resolveJudge(this.env);
-    return { judge, requested, warning, thresholds: thresholdsFor(judge, this.env), fallbackThresholds: thresholdsFor("heuristic"), unsureBelow: unsureBelow(this.env, judge), fallbackUnsureBelow: unsureBelow(this.env, "heuristic"), second: this.second?.name ?? null };
+    const { profile, env } = await this.judgeEnv();
+    const judge = (await this.judge()).name;
+    const second = (await this.second())?.name ?? null;
+    const { requested, warning } = resolveJudge(env);
+    const profiles = judgeProfiles(this.env as unknown as ProfileEnv);
+    return {
+      judge, requested, warning, profile, profiles: ["default", ...Object.keys(profiles.profiles)], ...(profiles.warning ? { profilesWarning: profiles.warning } : {}),
+      // Where memory text goes when each judge runs: none (stays in the Worker), cloudflare
+      // (Workers AI), or external with the host it is sent to.
+      egress: { judge: egressOf(judge, env.TRUST_JUDGE_URL), ...(second ? { second: egressOf(second, env.TRUST_JUDGE_SECOND_URL) } : {}) },
+      thresholds: thresholdsFor(judge, this.env), fallbackThresholds: thresholdsFor("heuristic"), unsureBelow: unsureBelow(this.env, judge), fallbackUnsureBelow: unsureBelow(this.env, "heuristic"), second,
+    };
   }
 
   // Nearest neighbours of a new write: same kind, still live, not its own parents.
@@ -380,7 +408,7 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // Judge a pair or a batch without storing anything (used by the eval harness).
   async judgeOnly(newer: MemoryText, older: MemoryText[]) {
-    return this.judge.judge(newer, older);
+    return (await this.judge()).judge(newer, older);
   }
 
   /** Judge decisions, oldest first, one page at a time: `after` is the last `n` already seen. */
