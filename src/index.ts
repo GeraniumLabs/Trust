@@ -191,13 +191,13 @@ const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Beare
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
-  fetch: (req: Request, env: Env) => observed(req, env, "public", () => route(req, env, PUBLIC)),
+  fetch: (req: Request, env: Env) => observed(req, env, "public", (r) => route(r, env, PUBLIC)),
 };
 
 /** The operator's own Workers, over a service binding to this entrypoint: see Via above. */
 export class Operator extends WorkerEntrypoint<Env> {
   fetch(req: Request) {
-    return observed(req, this.env, "operator", () => route(req, this.env, OPERATOR));
+    return observed(req, this.env, "operator", (r) => route(r, this.env, OPERATOR));
   }
 }
 
@@ -889,6 +889,8 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${token}`,
+          // The outer MCP request's id (set by observed()), so both log lines share it.
+          ...(req.headers.get("x-request-id") ? { "x-request-id": req.headers.get("x-request-id")! } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       }),
