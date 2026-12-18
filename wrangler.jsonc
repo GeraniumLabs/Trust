@@ -19,5 +19,8 @@
   // This binding makes `wrangler dev` open a remote session (needs a Cloudflare login).
   // `npm run dev:offline` runs without it and falls back to the heuristic judge.
   "ai": { "binding": "AI" },
+  // Per-space request metrics (src/observe.ts): one data point per /api and /mcp request. The
+  // dataset is created on the first write. Query it with the SQL API; see README "Metrics".
+  "analytics_engine_datasets": [{ "binding": "TRUST_METRICS", "dataset": "trust_requests" }],
   "observability": { "enabled": true }
 }

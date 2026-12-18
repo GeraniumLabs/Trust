@@ -31,11 +31,40 @@ npm run deploy       # your own workers.dev URL, shareable as-is
 | Worker (`src/index.ts`) | API and MCP router. Static files come from `public/`: the landing page at `/`, a four-step walk-through at `/try/`, the full interactive demo at `/demo/` |
 | Registry DO (`src/registry.ts`) | One per demo: scopes, sessions, walls, merged changes, audit trail. Authorizes every read and write |
 | Scope DO (`src/scope.ts`) | One per scope: SQLite tables for entries, append-only versions, sources, derivation links, recall receipts, promotion reviews, judge relations, corroborations |
-| Observability (`src/observe.ts`) | One JSON log line per `/api` and `/mcp` request (`type: "trust.request"`: space, route shape, action, status, ms, level, request id; never a body, token or cookie), and an optional Analytics Engine data point per request (bind a dataset as `TRUST_METRICS`; index = space, doubles = ms and status) for error and latency charts per space. Responses carry `X-Request-Id`; a caller's own plain id is kept. `TRUST_REQUEST_LOGS=0` turns the log lines off |
+| Observability (`src/observe.ts`) | One JSON log line per `/api` and `/mcp` request (`type: "trust.request"`: space, route shape, action, status, ms, level, request id; never a body, token or cookie), and an optional Analytics Engine data point per request (`TRUST_METRICS`, bound in `wrangler.jsonc` to the dataset `trust_requests`; see Metrics below) for error and latency charts per space. Responses carry `X-Request-Id`; a caller's own plain id is kept. `TRUST_REQUEST_LOGS=0` turns the log lines off |
 | Schema (`src/schema.ts`) | Versioned migrations for both DOs. Each object stores `schema_version` in its `meta` table and, on first use after a deploy, runs every newer migration in order, each in one transaction. To change a table, append a migration to `REGISTRY_MIGRATIONS` or `SCOPE_MIGRATIONS`; never edit or reorder one that has shipped. An object whose stored version is newer than the code refuses to start, so a rollback can't write to data a newer deploy migrated |
 | Judge (`src/judge.ts`) | Decides how a new memory relates to existing ones. Speaks the System One API, so Clef, Clef-Flash, Kev and Jev are interchangeable |
 
 Origin is attached by the server from the session. Agents can add sources but can't claim an origin. An entry with no sources is stored as `unverified`, the lowest trust tier.
+
+### Metrics
+
+Every `/api` and `/mcp` request writes one data point to the Analytics Engine dataset `trust_requests` (binding `TRUST_METRICS` in `wrangler.jsonc`; the dataset is created on the first write). A self-hosted deploy that doesn't want it can delete that binding: nothing else depends on it.
+
+| Column | Holds |
+|---|---|
+| `index1` | space id |
+| `blob1` | route shape, e.g. `/api/spaces/:space/recall` |
+| `blob2` | method |
+| `blob3` | status, as text |
+| `blob4` | `public` or `operator` |
+| `blob5` | action, e.g. `recall` |
+| `double1` | milliseconds |
+| `double2` | status |
+
+Error rate and latency per space over the last day, with the [SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/) (`_sample_interval` weights for sampling):
+
+```sql
+SELECT
+  index1 AS space,
+  SUM(_sample_interval) AS requests,
+  sumIf(_sample_interval, double2 >= 500) / SUM(_sample_interval) AS error_rate,
+  quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms
+FROM trust_requests
+WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY space
+ORDER BY requests DESC
+```
 
 ## Identity
 
