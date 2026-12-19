@@ -9,6 +9,7 @@ import { authRoutes, currentUser, signInReady, type AuthEnv, type User } from ".
 import { keks, type KeyEnv } from "./keys";
 import { observed, type ObserveEnv } from "./observe";
 import { limitParam, newestPage, PAGE_MAX } from "./page";
+import { isJurisdiction, jurisdictionOf, JURISDICTIONS, newSpaceId, registryStub, scopeStub as scopeOf } from "./place";
 
 export { Registry, Scope };
 
@@ -25,6 +26,7 @@ interface Env extends AuthEnv, KeyEnv, ObserveEnv {
   // service binding instead: TRUST_DISABLE_DEMO makes POST /api/demo answer 404, TRUST_DISABLE_NEW
   // makes the /new page answer 404. Unset (or any other value), both keep today's behaviour.
   TRUST_DISABLE_DEMO?: string;
+  TRUST_DEV_NO_JURISDICTION?: string; // local dev only: see src/place.ts
   TRUST_DISABLE_NEW?: string;
 }
 
@@ -111,7 +113,7 @@ const DAY = 24 * 3600 * 1000;
 /** Prune a space by its retention policy: each scope, then the audit. Logged to the audit. */
 async function pruneSpace(env: Env, space: string, reg: Registry, policy: Partial<Record<RetentionKey, number>>, actor: string) {
   const scopes: Record<string, { receipts: number; relations: number; versions: number; more: boolean }> = {};
-  for (const d of await reg.scopes()) scopes[d.id] = await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).prune(policy);
+  for (const d of await reg.scopes()) scopes[d.id] = await (scopeOf(env, space, d.id) as unknown as Scope).prune(policy);
   const audit = await reg.pruneAudit(policy.audit_days);
   const total = (k: "receipts" | "relations" | "versions") => Object.values(scopes).reduce((n, s) => n + s[k], 0);
   await reg.logPrune(actor, `receipts ${total("receipts")}, relations ${total("relations")}, versions ${total("versions")}, audit ${audit}`);
@@ -191,13 +193,13 @@ const bearer = (req: Request) => req.headers.get("authorization")?.match(/^Beare
 // Constant-time comparison of two secrets (via their hashes, so lengths don't leak either).
 
 const handler = {
-  fetch: (req: Request, env: Env) => observed(req, env, "public", () => route(req, env, PUBLIC)),
+  fetch: (req: Request, env: Env) => observed(req, env, "public", (r) => route(r, env, PUBLIC)),
 };
 
 /** The operator's own Workers, over a service binding to this entrypoint: see Via above. */
 export class Operator extends WorkerEntrypoint<Env> {
   fetch(req: Request) {
-    return observed(req, this.env, "operator", () => route(req, this.env, OPERATOR));
+    return observed(req, this.env, "operator", (r) => route(r, this.env, OPERATOR));
   }
 }
 
@@ -227,10 +229,15 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         if (!parts[2] && req.method === "GET") return json(user);
         const mine = (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${user.id}`)) as unknown as Registry);
         if (parts[2] === "spaces" && !parts[3] && req.method === "GET") {
-          return json((await mine.owned()).map((o) => ({ ...o, url: `${url.origin}/api/spaces/${o.space}` })));
+          const list = await mine.owned();
+          for (const o of list) {
+            const j = jurisdictionOf(o.space);
+            if (j) Object.assign(o, { jurisdiction: j, name: (await (registryStub(env, o.space) as unknown as Registry).info().catch(() => null))?.name ?? "" });
+          }
+          return json(list.map((o) => ({ ...o, url: `${url.origin}/api/spaces/${o.space}` })));
         }
         if (parts[2] === "spaces" && parts[3] && parts[4] === "admin-key" && req.method === "POST") {
-          const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[3])) as unknown as Registry;
+          const reg = registryStub(env, parts[3]) as unknown as Registry;
           const owner = await reg.owner().catch(() => null);
           if (owner?.id !== user.id) return fail("That isn't one of your spaces.", 404);
           return json({ space: parts[3], url: `${url.origin}/api/spaces/${parts[3]}`, adminToken: await reg.newAdminKey(`owner:${user.login}`) });
@@ -251,7 +258,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const limited = await creationLimit(req, env, via, null);
         if (limited) return limited;
         const id = crypto.randomUUID().slice(0, 8);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
+        const reg = registryStub(env, id) as unknown as Registry;
         const { adminToken } = await reg.setup(DEMO_SCOPES);
         return json({ demo: id, scopes: DEMO_SCOPES, adminToken });
       }
@@ -266,12 +273,18 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         // doesn't use up a visitor's (or the server's) quota.
         const limited = await creationLimit(req, env, via, user);
         if (limited) return limited;
-        const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(id)) as unknown as Registry;
+        // { jurisdiction: "eu" | "us" | "fedramp" } keeps the space's Registry and scopes in that
+        // Cloudflare jurisdiction; the id starts with it (eu-...). Left out, the space is unrestricted.
+        const jurisdiction = body.jurisdiction ?? undefined;
+        if (jurisdiction !== undefined && !isJurisdiction(jurisdiction)) return fail(`jurisdiction must be one of ${JURISDICTIONS.join(", ")}`, 400);
+        const id = newSpaceId(jurisdiction);
+        const reg = registryStub(env, id) as unknown as Registry;
         const name = body.name ? String(body.name).slice(0, 120) : undefined;
         const { adminToken } = await reg.setup(defs, { persistent: true, name, owner: user ?? undefined });
-        if (user) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${user.id}`)) as unknown as Registry).own(id, name ?? "");
-        return json({ space: id, persistent: true, scopes: defs, adminToken });
+        // The owner's list of spaces is a global object: for a space in a jurisdiction it holds only
+        // the id, and the name is read from the space itself when the list is shown.
+        if (user) await (env.REGISTRY.get(env.REGISTRY.idFromName(`__user:${user.id}`)) as unknown as Registry).own(id, jurisdiction ? "" : name ?? "");
+        return json({ space: id, persistent: true, scopes: defs, adminToken, ...(jurisdiction ? { jurisdiction } : {}) });
       }
       // POST /api/spaces/:id/admin-key -> a new admin token for a space, from the operator's own
       // Worker through the Operator entrypoint (as space creation above): earlier
@@ -279,7 +292,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // so a leaked key can't be used to mint a fresh one from outside.
       if (parts[1] === "spaces" && parts[3] === "admin-key" && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        const reg = registryStub(env, parts[2]) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         return json({ space: parts[2], url: `${url.origin}/api/spaces/${parts[2]}`, adminToken: await reg.newAdminKey("operator") });
       }
@@ -291,7 +304,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       if (parts[1] === "spaces" && parts[3] === "erase" && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
         const space = parts[2];
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
+        const reg = registryStub(env, space) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         const all = body.all === true;
         if (all === (typeof body.scope === "string")) return fail("erase needs either { scope } or { all: true }", 400);
@@ -299,7 +312,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const targets = all ? defs : defs.filter((d) => d.id === body.scope);
         if (!targets.length) return fail("Unknown scope", 404);
         const actor = String(body.actor || "operator").slice(0, 200);
-        const stub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${space}:${scope}`)) as unknown as Scope;
+        const stub = (scope: string) => scopeOf(env, space, scope) as unknown as Scope;
         const precedent = defs.find((d) => d.kind === "precedent")?.id ?? null;
         const erased: { scope: string; count: number; at: number }[] = [];
         for (const d of targets) {
@@ -319,7 +332,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // now; otherwise one runs at most once a day, on a write to the space.
       if (parts[1] === "spaces" && (parts[3] === "retention" || parts[3] === "prune") && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        const reg = registryStub(env, parts[2]) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         const actor = `operator:${String(body?.actor || "operator").slice(0, 200)}`;
         if (parts[3] === "prune") {
@@ -341,7 +354,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // the space's usage, as GET usage does. A request over a quota gets 429 with Retry-After.
       if (parts[1] === "spaces" && parts[3] === "quotas" && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        const reg = registryStub(env, parts[2]) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         if (!body || typeof body !== "object" || Array.isArray(body)) return fail("quotas needs an object of limits", 400);
         const { actor, ...limits } = body;
@@ -359,7 +372,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       if (parts[1] === "spaces" && parts[3] === "resign" && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
         const space = parts[2];
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(space)) as unknown as Registry;
+        const reg = registryStub(env, space) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         if (!env.TRUST_SIGNING_KEY && !(await keks(env)).length) return fail("No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY): set one before re-signing.", 409);
         const all = body.all === true;
@@ -370,7 +383,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         const actor = String(body.actor || "operator").slice(0, 200);
         const scopes = [];
         for (const d of targets) {
-          const stub = env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope;
+          const stub = scopeOf(env, space, d.id) as unknown as Scope;
           scopes.push({ scope: d.id, ...(await stub.resignAll(actor, body.acceptUnverified === true)) });
         }
         // After a full re-sign nothing is signed with the space's previous keys, so they go, unless a
@@ -378,7 +391,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         let dropped: string[] = [];
         if (all && !scopes.some((s) => s.tampered.length)) {
           dropped = await reg.dropPreviousKeys(`operator:${actor}`);
-          if (dropped.length) for (const d of defs) await (env.SCOPE.get(env.SCOPE.idFromName(`${space}:${d.id}`)) as unknown as Scope).reloadKeys();
+          if (dropped.length) for (const d of defs) await (scopeOf(env, space, d.id) as unknown as Scope).reloadKeys();
         }
         return json({ space, acceptUnverified: body.acceptUnverified === true, scopes, droppedKeys: dropped });
       }
@@ -388,10 +401,10 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       const demo = parts[2];
       const action = parts[3];
       // Casts: the generated RPC stub types exceed TS's depth limit for these return shapes.
-      const reg = env.REGISTRY.get(env.REGISTRY.idFromName(demo)) as unknown as Registry;
+      const reg = registryStub(env, demo) as unknown as Registry;
       if (!(await reg.exists())) return fail("This demo has expired. Start a new one.", 410);
       if (!methodAllowed(req.method, action)) return fail("Method not allowed", 405);
-      const scopeStub = (scope: string) => env.SCOPE.get(env.SCOPE.idFromName(`${demo}:${scope}`)) as unknown as Scope;
+      const scopeStub = (scope: string) => scopeOf(env, demo, scope) as unknown as Scope;
 
       // Identity comes from the bearer token only. Agents get a token when an admin starts their
       // session; the admin token comes back when the space is created. A session id in the body
@@ -863,7 +876,7 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
 
   // Every MCP request, the handshake included, needs an agent's session token.
   if (legacy) return error(-32001, "Session URLs are no longer accepted. Connect to /mcp/<space> and send the session token as Authorization: Bearer <token>.");
-  const reg = env.REGISTRY.get(env.REGISTRY.idFromName(demo)) as unknown as Registry;
+  const reg = registryStub(env, demo) as unknown as Registry;
   const token = bearer(req);
   const caller = await reg.authenticate(token).catch(() => null);
   if (caller?.kind !== "agent") return error(-32001, caller ? "MCP is for agents: use a session token, not the admin token." : "Missing, unknown, expired or revoked token.");
@@ -889,6 +902,8 @@ async function mcp(req: Request, env: Env, url: URL): Promise<Response> {
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${token}`,
+          // The outer MCP request's id (set by observed()), so both log lines share it.
+          ...(req.headers.get("x-request-id") ? { "x-request-id": req.headers.get("x-request-id")! } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       }),

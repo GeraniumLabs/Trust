@@ -625,6 +625,29 @@ await test("API and MCP responses carry X-Request-Id, keeping a caller's own", a
   assert.equal((await fetch(`${BASE}/`)).headers.get("x-request-id"), null, "static pages aren't logged");
 });
 
+// ---------- data residency: a space created in a jurisdiction keeps its objects there ----------
+await test("a space created with jurisdiction eu lives in the EU, and its scopes follow", async () => {
+  assert.equal((await op("POST", "/spaces", { scopes: [{ id: "proj", kind: "project" }], jurisdiction: "mars" })).status, 400);
+  const plain = (await op("POST", "/spaces", { scopes: [{ id: "proj", kind: "project" }] })).data;
+  assert.match(plain.space, /^[0-9a-f]{12}$/, "no jurisdiction: the id is as before");
+  assert.equal((await api("GET", `/spaces/${plain.space}`, undefined, plain.adminToken)).data.jurisdiction, null);
+  const made = (await op("POST", "/spaces", { name: "Kanzlei", jurisdiction: "eu", scopes: [{ id: "akte", kind: "matter", client: "Muster" }] })).data;
+  assert.match(made.space, /^eu-[0-9a-f]{12}$/);
+  assert.equal(made.jurisdiction, "eu");
+  const info = (await api("GET", `/spaces/${made.space}`, undefined, made.adminToken)).data;
+  assert.equal(info.jurisdiction, "eu");
+  assert.equal(typeof info.enforced, "boolean", "says whether the runtime holds it to the EU (local workerd can't)");
+  assert.equal(info.name, "Kanzlei");
+  const s = (await api("POST", `/spaces/${made.space}/sessions`, { scope: "akte", agent: "clerk", supervisor: "Eva" }, made.adminToken)).data;
+  const m = (await api("POST", `/spaces/${made.space}/remember`, { title: "Frist", body: "Die Berufungsfrist endet am 3. März.", sources: [{ uri: "akte/frist.pdf", hash: "f1" }] }, s.token)).data;
+  assert.ok(m.id, "writes reach the EU scope");
+  const r = (await api("POST", `/spaces/${made.space}/recall`, { query: "Berufungsfrist" }, s.token)).data;
+  assert.ok(JSON.stringify(r).includes(m.id), "and recalls find them");
+  assert.equal((await api("GET", `/spaces/${made.space}/verify/akte/${m.id}`, undefined, made.adminToken)).data.valid, true, "the scope finds its EU Registry's keys");
+  // The same id without the prefix is a different, unrestricted space: it doesn't exist.
+  assert.equal((await api("GET", `/spaces/${made.space.slice(3)}`, undefined, made.adminToken)).status === 200, false);
+});
+
 // ---------- stats: stored memory count by scope, per space ----------
 {
   const mk = async () => {

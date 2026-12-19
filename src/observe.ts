@@ -49,18 +49,26 @@ export function describe(url: URL): { route: string; space: string | null; actio
 
 /**
  * Run a request through `handle`, then log it and record its metrics. The response carries
- * X-Request-Id, the same id as the log line, so a caller (or trusthq) can find it.
+ * X-Request-Id, the same id as the log line, so a caller (or trusthq) can find it. `handle` gets
+ * the request with X-Request-Id set to that id, so a call it makes back into the API (an MCP tool
+ * call) can pass the id on and log under the same one.
  */
-export async function observed(req: Request, env: ObserveEnv, via: "public" | "operator", handle: () => Promise<Response>): Promise<Response> {
+export async function observed(req: Request, env: ObserveEnv, via: "public" | "operator", handle: (req: Request) => Promise<Response>): Promise<Response> {
   const url = new URL(req.url);
-  if (!url.pathname.startsWith("/api/") && !url.pathname.startsWith("/mcp/")) return handle();
+  if (!url.pathname.startsWith("/api/") && !url.pathname.startsWith("/mcp/")) return handle(req);
   const given = req.headers.get("x-request-id");
   const id = given && ID.test(given) ? given : crypto.randomUUID();
   const start = Date.now();
   let res: Response | null = null;
   let thrown: unknown = null;
   try {
-    res = await handle();
+    let tagged = req;
+    if (given !== id) {
+      const headers = new Headers(req.headers);
+      headers.set("x-request-id", id);
+      tagged = new Request(req, { headers });
+    }
+    res = await handle(tagged);
   } catch (e) {
     thrown = e;
   }

@@ -87,4 +87,15 @@ await test("account routes keep the space and drop nothing sensitive", async () 
   assert.deepEqual(O.describe(new URL("https://t/api/spaces/xyz")), { route: "/api/spaces/:space", space: "xyz", action: "" });
 });
 
+await test("the handler gets the request tagged with the logged id, so self-calls can pass it on", async () => {
+  let seen = null;
+  const fresh = await run("https://t.example/mcp/s3", { method: "POST", body: "{}" }, async (r) => { seen = r.headers.get("x-request-id"); return new Response(await r.text()); });
+  assert.equal(seen, fresh.lines[0].id);
+  assert.equal(fresh.res.headers.get("x-request-id"), seen);
+  const inner = await run("https://t.example/api/demo/s3/recall", { method: "POST", headers: { "x-request-id": seen } }, async (r) => { assert.equal(r.headers.get("x-request-id"), seen); return new Response("{}"); });
+  assert.equal(inner.lines[0].id, seen, "an inner call that passes the id on logs under the same one");
+  const bad = await run("https://t.example/api/spaces/s1/stats", { headers: { "x-request-id": "no good!" } }, async (r) => { seen = r.headers.get("x-request-id"); return new Response("{}"); });
+  assert.equal(seen, bad.lines[0].id, "a malformed caller id is replaced before the handler sees it");
+});
+
 console.log(`${passed} passed`);
