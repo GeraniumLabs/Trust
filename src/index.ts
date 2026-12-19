@@ -355,7 +355,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
       // switches at once; GET judge-config shows the choice and where memory text goes.
       if (parts[1] === "spaces" && parts[3] === "judge" && !parts[4] && req.method === "POST") {
         if (!via.operator) return fail("Not found", 404);
-        const reg = env.REGISTRY.get(env.REGISTRY.idFromName(parts[2])) as unknown as Registry;
+        const reg = registryStub(env, parts[2]) as unknown as Registry;
         if (!(await reg.exists())) return fail("Not found", 404);
         const profile = body?.profile === null ? "default" : body?.profile;
         if (typeof profile !== "string" || !isProfile(env as unknown as ProfileEnv, profile)) {
@@ -363,8 +363,8 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
         }
         await reg.setJudgeProfile(profile, `operator:${String(body.actor || "operator").slice(0, 200)}`);
         const defs = await reg.scopes();
-        for (const id of [...defs.map((d) => d.id), "judge-scratch"]) await (env.SCOPE.get(env.SCOPE.idFromName(`${parts[2]}:${id}`)) as unknown as Scope).reloadJudge();
-        return json({ space: parts[2], ...(await (env.SCOPE.get(env.SCOPE.idFromName(`${parts[2]}:judge-scratch`)) as unknown as Scope).judgeConfig()) });
+        for (const id of [...defs.map((d) => d.id), "judge-scratch"]) await (scopeOf(env, parts[2], id) as unknown as Scope).reloadJudge();
+        return json({ space: parts[2], ...(await (scopeOf(env, parts[2], "judge-scratch") as unknown as Scope).judgeConfig()) });
       }
       // POST /api/spaces/:id/quotas -> set a space's quotas, from the operator's own Worker only (as
       // erase above): { requests_per_minute, requests_per_month, writes_per_month, recalls_per_month },
