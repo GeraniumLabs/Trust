@@ -7,6 +7,7 @@ import type { Corroboration, Derivation, Entry, RememberInput, SourceRef, Status
 import { hmacHex, hmacKey, keks, keyId, unwrap, type KeyEnv, type SigningKey, type WrappedKey } from "./keys";
 import { migrate, SCOPE_MIGRATIONS } from "./schema";
 import { newestPage, pageOf, PAGE_MAX, splitCursor } from "./page";
+import { registryStub } from "./place";
 import { egressOf, envForProfile, isUnsure, judgeProfiles, makeJudge, makeSecondJudge, resolveJudge, type ProfileEnv, RELATIONS, thresholdsFor, unsureBelow, type Judge, type JudgeEnv, type Judgment, type MemoryText, type Relation, type Thresholds } from "./judge";
 
 const TRUST_WEIGHT: Record<TrustTier, number> = { reviewed: 3, sourced: 2, unverified: 1 };
@@ -22,6 +23,7 @@ interface ScopeEnv extends JudgeEnv, KeyEnv {
   // TRUST_SIGNING_KEY, the server-wide key, and verifies with it and TRUST_SIGNING_KEY_PREVIOUS.
   // With neither, nothing is signed and every verify answers valid: false: there is no built-in key.
   REGISTRY: DurableObjectNamespace;
+  TRUST_DEV_NO_JURISDICTION?: string; // local dev only: see src/place.ts
 }
 
 const NO_KEY = "No signing key is configured (TRUST_KEK or TRUST_SIGNING_KEY), so this server can't sign or verify memories.";
@@ -54,7 +56,7 @@ export class Scope extends DurableObject<ScopeEnv> {
   private async judgeEnv() {
     if (this.judgeEnvCache) return this.judgeEnvCache;
     let profile = "default";
-    if (this.space) profile = (await (this.env.REGISTRY.get(this.env.REGISTRY.idFromName(this.space)) as any).judgeProfile().catch(() => null)) ?? "default";
+    if (this.space) profile = (await (registryStub(this.env, this.space) as any).judgeProfile().catch(() => null)) ?? "default";
     return (this.judgeEnvCache = { profile, env: envForProfile(this.env as unknown as ProfileEnv, profile) });
   }
 
@@ -443,7 +445,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     if (this.keyCache) return this.keyCache;
     let ring: WrappedKey[] = [];
     if (this.space) {
-      const reg = this.env.REGISTRY.get(this.env.REGISTRY.idFromName(this.space)) as any;
+      const reg = registryStub(this.env, this.space) as any;
       ring = create ? await reg.ensureKeyring("first-write") : await reg.keyring();
     }
     if (ring.length) {

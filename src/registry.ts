@@ -4,11 +4,13 @@
 import { DurableObject } from "cloudflare:workers";
 import type { SessionInfo } from "./types";
 import { migrate, REGISTRY_MIGRATIONS } from "./schema";
+import { jurisdictionOf, scopeStub } from "./place";
 import { importWrappedKey, keks, newWrappedKey, unwrap, wrap, type KeyEnv, type WrappedKey } from "./keys";
 
 export interface RegistryEnv extends KeyEnv {
   SCOPE: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
+  TRUST_DEV_NO_JURISDICTION?: string; // local dev only: see src/place.ts
 }
 
 const DEMO_TTL_MS = 60 * 60 * 1000; // throwaway demos expire after an hour
@@ -293,6 +295,10 @@ export class Registry extends DurableObject<RegistryEnv> {
     const audited = this.ctx.storage.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE action = 'authenticate'`).one().n as number;
     return {
       name: meta("name"), persistent: meta("persistent") === "1", created_at: Number(meta("created_at")), scopes: await this.scopes(),
+      // Where this space's data lives: the jurisdiction its id names (null: unrestricted), and whether
+      // the runtime confirms this object is held to it (false only in local dev, which can't).
+      jurisdiction: jurisdictionOf(this.space) ?? null,
+      ...(jurisdictionOf(this.space) ? { enforced: this.ctx.id.jurisdiction === jurisdictionOf(this.space) } : {}),
       // Authenticated operations so far (a demo stops at OP_LIMIT), and refused tokens: how many, and how many audit rows they took.
       ops: Number(meta("ops") ?? 0), ...(meta("persistent") === "1" ? {} : { op_limit: OP_LIMIT }),
       refused_tokens: { count: Number(meta("denied_tokens") ?? 0), audit_rows: audited },
@@ -616,7 +622,7 @@ export class Registry extends DurableObject<RegistryEnv> {
     this.init();
     const space = (this.ctx.storage.sql.exec(`SELECT v FROM meta WHERE k = 'space'`).toArray()[0] as any)?.v ?? this.space;
     if (space) {
-      for (const s of await this.scopes()) await (this.env.SCOPE.get(this.env.SCOPE.idFromName(`${space}:${s.id}`)) as any).destroy();
+      for (const s of await this.scopes()) await (scopeStub(this.env, space, s.id) as any).destroy();
     }
     await this.ctx.storage.deleteAll();
     this.ready = false;
