@@ -422,6 +422,87 @@ await test("rolling back a session withdraws its corroborations and the trust th
   assert.deepEqual(e.corroborations.map((x) => x.session), [c.id]);
 });
 
+await test("a corroboration's parents lift trust only while they stand, and a recalled memory saved back is an echo", async () => {
+  const d = (await api("POST", "/demo")).data;
+  const at = (p) => `/demo/${d.demo}${p}`;
+  const start = async (agent) => (await api("POST", at("/sessions"), { scope: "contoso", agent, supervisor: "Casey" }, d.adminToken)).data;
+  const save = async (s, b) => (await api("POST", at("/remember"), b, s.token)).data;
+  const admin = async (p, b) => (await api(b ? "POST" : "GET", at(p), b, d.adminToken)).data;
+  const entry = async (id) => (await admin(`/why/contoso/${id}`)).entry;
+  const valid = async (id) => (await admin(`/verify/contoso/${id}`)).valid;
+  const [a, b, c] = [await start("writer"), await start("reader"), await start("third")];
+
+  // An unsourced claim, corroborated by a write derived from notes that cite a file.
+  const claim = { title: "Contoso renews in March", body: "Contoso renews its contract every March." };
+  const orig = await save(a, claim);
+  assert.equal(orig.trust, "unverified");
+  const notes = await save(a, { title: "Team chat notes", body: "Somebody mentioned renewal timing over lunch.", sources: [{ uri: "chat/rumour.md", hash: "r1" }] });
+  const dup = await save(c, { ...claim, parents: [notes.id, "c-999"] });
+  assert.equal(dup.id, orig.id, "folded in");
+  assert.equal(dup.trust, "sourced", "the notes lift it");
+  assert.deepEqual(dup.corroborations[0].parents, [notes.id], "the parents are saved with the corroboration (unknown ids dropped)");
+  assert.ok(!dup.corroborations[0].echo, "that session never recalled the claim");
+  assert.equal(await valid(orig.id), true);
+
+  // Removing the file quarantines the notes, and the claim loses the trust they lent, nothing more.
+  const out = await admin("/remove-source", { scope: "contoso", uri: "chat/rumour.md" });
+  assert.deepEqual(out.quarantined, [notes.id]);
+  assert.deepEqual(out.retrusted, [{ entry: orig.id, trust: { from: "sourced", to: "unverified" } }]);
+  let e = await entry(orig.id);
+  assert.equal(e.status, "active", "lowered, not quarantined");
+  assert.equal(e.trust, "unverified");
+  assert.equal(await valid(orig.id), true, "re-signed at its new trust");
+  assert.match((await admin(`/history/contoso/${orig.id}`)).at(-1).note, /trust sourced -> unverified/);
+  assert.equal((await save(b, { ...claim, parents: [notes.id] })).trust, "unverified", "a quarantined parent lends nothing");
+
+  // A second standing parent keeps the trust; so does a source of the memory's own.
+  const n1 = await save(a, { title: "Desk phone list", body: "Extensions for the third floor.", sources: [{ uri: "contoso/phones.md", hash: "p1" }] });
+  const n2 = await save(a, { title: "Parking permits", body: "Garage spaces are assigned by badge number.", sources: [{ uri: "contoso/parking.md", hash: "g1" }] });
+  const held = await save(a, { title: "Contoso office closes at six", body: "Contoso's office doors lock at six." });
+  await save(c, { title: held.title, body: held.body, parents: [n1.id, n2.id] });
+  await admin("/remove-source", { scope: "contoso", uri: "contoso/phones.md" });
+  assert.equal((await entry(held.id)).trust, "sourced", "the other parent still stands");
+  await api("POST", at("/retract"), { entry: n2.id, reason: "wrong" }, a.token);
+  assert.equal((await entry(held.id)).trust, "unverified", "a retracted parent lends nothing either");
+
+  // A memory can't be held up by something derived from it.
+  const root = await save(a, { title: "Contoso prefers email", body: "Contoso prefers email over calls." });
+  const child = await save(a, { title: "Draft outreach plan", body: "Write first, ring later.", parents: [root.id] });
+  assert.equal((await save(c, { title: root.title, body: root.body, parents: [child.id] })).trust, "unverified");
+
+  // An agent that recalled a memory and saves it back is an echo: recorded, not counted.
+  const said = await save(a, { title: "Contoso audits quarterly", body: "Contoso runs an internal audit every quarter." });
+  const prop = await save(a, { title: "Badge printer manual", body: "Load ribbons face down.", sources: [{ uri: "contoso/printer.md", hash: "b1" }] });
+  await api("POST", at("/recall"), { query: "Contoso audits quarterly", step: 1 }, b.token);
+  const echo = await save(b, { title: said.title, body: said.body, parents: [prop.id] });
+  assert.equal(echo.id, said.id);
+  assert.equal(echo.deduped.echo, true, "the agent is told");
+  assert.equal(echo.corroborations[0].echo, true);
+  assert.equal(echo.trust, "unverified", "an echo's parents lift nothing");
+  assert.equal(echo.updated_at, said.updated_at, "nor does it look fresher in recall");
+  assert.equal(await valid(said.id), true);
+  // Evidence it then brings is evidence, whoever saves it.
+  const checked = await save(b, { title: said.title, body: said.body, sources: [{ uri: "contoso/audit.pdf", hash: "a1" }] });
+  assert.equal(checked.corroborations[1].echo, true);
+  assert.equal(checked.trust, "sourced", "a source the memory didn't have still counts");
+});
+
+await test("relate duplicate carries the merged memory's parents with it", async () => {
+  const d = (await api("POST", "/demo")).data;
+  const at = (p) => `/demo/${d.demo}${p}`;
+  const s = (await api("POST", at("/sessions"), { scope: "contoso", agent: "writer", supervisor: "Casey" }, d.adminToken)).data;
+  const save = async (b) => (await api("POST", at("/remember"), b, s.token)).data;
+  const notes = await save({ title: "Team chat notes", body: "Somebody mentioned timing over lunch.", sources: [{ uri: "chat/rumour.md", hash: "r1" }] });
+  const older = await save({ title: "Contoso ships on Fridays", body: "Contoso ships its orders on Fridays." });
+  const newer = await save({ title: "Friday is dispatch day", body: "Outbound parcels leave the warehouse at the end of each week.", parents: [notes.id] });
+  const rel = (await api("POST", at("/relate"), { scope: "contoso", entry: newer.id, other: older.id, relation: "duplicate" }, s.token)).data;
+  assert.equal(rel.action, "merged");
+  assert.equal(rel.other.trust, "sourced");
+  assert.deepEqual(rel.other.corroborations[0].parents, [notes.id]);
+  await api("POST", at("/remove-source"), { scope: "contoso", uri: "chat/rumour.md" }, d.adminToken);
+  assert.equal((await api("GET", at(`/why/contoso/${older.id}`), undefined, d.adminToken)).data.entry.trust, "unverified");
+});
+
 await test("a write that adds a figure is kept, not merged", async () => {
   const r = (await remember(j2, "contoso", { title: "Contoso invoices use EUR", body: "Contoso invoices are issued in EUR from the Dublin entity, net 45.", sources: [{ uri: "contoso/billing/config.ts", hash: "aa11" }], step: 4 })).data;
   assert.ok(!r.deduped);

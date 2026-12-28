@@ -14,6 +14,10 @@ const TRUST_WEIGHT: Record<TrustTier, number> = { reviewed: 3, sourced: 2, unver
 // Flagged entries are still recalled, but ranked below clean ones and labeled.
 const STATUS_PENALTY: Record<string, number> = { active: 0, contested: 1.5, stale: 1.5, superseded: 2.5 };
 const TRUST_RANK: Record<TrustTier, number> = { unverified: 0, sourced: 1, reviewed: 2 };
+// A memory in one of these is no longer relied on (recall hides it), so it lends no trust.
+const FALLEN: Status[] = ["quarantined", "retracted"];
+/** A memory whose trust was worked out again because a parent of a corroboration fell. */
+type Retrusted = { entry: string; trust: { from: TrustTier; to: TrustTier } };
 
 const NEIGHBOURS = 5;
 
@@ -173,9 +177,10 @@ export class Scope extends DurableObject<ScopeEnv> {
     if (dup) {
       // The merged write has no id of its own; its judgments are logged against the entry it joined.
       this.recordRelations(`merged:${dup.c.id}`, pairs, new Map([[dup.c.id, "merged"]]));
-      const merged = await this.corroborate(dup.c.id, input, trust, dup.j);
+      const merged = await this.corroborate(dup.c.id, { ...input, parents }, trust, dup.j);
       const notes = await this.noteUnsure(dup.c.id, input, pairs.filter((p) => p.c.id !== dup.c.id));
-      return { ...merged, deduped: { into: dup.c.id, judge: dup.j.judge, confidence: dup.j.confidence }, unsure: notes };
+      const echo = merged.corroborations?.at(-1)?.echo;
+      return { ...merged, deduped: { into: dup.c.id, judge: dup.j.judge, confidence: dup.j.confidence, ...(echo ? { echo } : {}) }, unsure: notes };
     }
 
     const id = `${prefix}-${this.next("entry")}`;
@@ -292,8 +297,10 @@ export class Scope extends DurableObject<ScopeEnv> {
         action = "conflict";
       }
     } else if (relation === "duplicate") {
-      await this.corroborate(other, { title: a.title, body: a.body, sources: a.sources.map((s) => ({ uri: s.uri, hash: s.hash ?? undefined, kind: s.kind })), origin: a.origin, kind: a.kind } as RememberInput,
-        a.trust, { relation, confidence: 1, probabilities: {} as Judgment["probabilities"], judge: by, ms: 0 });
+      // Its lineage comes with it: its own parents, and those of the corroborations that counted for it.
+      const parents = [...new Set([...a.parents, ...(a.corroborations ?? []).filter((c) => !c.echo).flatMap((c) => c.parents)])];
+      await this.corroborate(other, { title: a.title, body: a.body, sources: a.sources.map((s) => ({ uri: s.uri, hash: s.hash ?? undefined, kind: s.kind })), parents, origin: a.origin, kind: a.kind } as RememberInput,
+        a.trust, { relation, confidence: 1, probabilities: {} as Judgment["probabilities"], judge: by, ms: 0 }, a.created_at);
       this.setStatus([entry], "retracted", by, `merged into ${other} as a duplicate (${why})`);
       action = "merged";
     }
@@ -378,15 +385,20 @@ export class Scope extends DurableObject<ScopeEnv> {
         a, c.id, j.relation, j.confidence, j.judge, j.fallback ?? null, j.ms, actions.get(c.id) ?? null, now);
   }
 
-  // A duplicate write becomes corroboration: its origin and sources join the existing entry,
-  // which keeps one body and gains independent support. The write is never silently dropped.
-  private async corroborate(id: string, input: RememberInput, trust: TrustTier, j: Judgment): Promise<Entry> {
+  // A duplicate write becomes corroboration: its origin, sources and parents join the existing
+  // entry, which keeps one body and gains independent support. The write is never silently dropped.
+  // Its sources are linked to the entry. Its parents stay on the corroboration, and lend trust only
+  // while they stand (see standingTrust). If its session had recalled the entry before writing
+  // (`written`), the write is an echo of what Trust told it: recorded, but not a witness, and its
+  // parents lend nothing. A source the entry didn't have is evidence whoever brings it, so it counts.
+  private async corroborate(id: string, input: RememberInput, trust: TrustTier, j: Judgment, written = Date.now()): Promise<Entry> {
     const sql = this.ctx.storage.sql;
     const e = this.get(id)!;
     const o = input.origin;
     const now = Date.now();
     const sources = input.sources ?? [];
-    const newTrust = TRUST_RANK[trust] > TRUST_RANK[e.trust] ? trust : e.trust;
+    const parents = input.parents ?? [];
+    const echo = sql.exec(`SELECT 1 FROM receipts WHERE entry = ? AND session = ? AND at <= ? LIMIT 1`, id, o.session, written).toArray().length > 0;
     this.ctx.storage.transactionSync(() => {
       // The sources this write links that the entry didn't have yet: a rollback of this session
       // unlinks exactly these (unless another standing corroboration cites them too).
@@ -397,15 +409,66 @@ export class Scope extends DurableObject<ScopeEnv> {
         if (!sql.exec(`SELECT 1 FROM entry_sources WHERE entry = ? AND source = ?`, id, sid).toArray().length) added.push(sid);
         sql.exec(`INSERT OR IGNORE INTO entry_sources VALUES (?, ?)`, id, sid);
       }
-      sql.exec(`INSERT INTO corroborations (entry, agent, session, supervisor, step, sources, judge, confidence, at, trust, added_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, o.agent, o.session, o.supervisor, o.step ?? 0, JSON.stringify(sources), j.judge, j.confidence, now, trust, JSON.stringify(added));
+      sql.exec(`INSERT INTO corroborations (entry, agent, session, supervisor, step, sources, judge, confidence, at, trust, added_sources, parents, echo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, o.agent, o.session, o.supervisor, o.step ?? 0, JSON.stringify(sources), j.judge, j.confidence, now, trust, JSON.stringify(added), JSON.stringify(parents), echo ? 1 : 0);
+      // A corroboration only ever raises trust. `reviewed` comes with a write a person approved.
+      const earned = trust === "reviewed" ? trust : this.standingTrust(id, e.trust);
+      const newTrust = TRUST_RANK[earned] > TRUST_RANK[e.trust] ? earned : e.trust;
       const v = e.version + 1;
-      sql.exec(`UPDATE entries SET version = ?, trust = ?, updated_at = ? WHERE id = ?`, v, newTrust, now, id);
+      sql.exec(`UPDATE entries SET version = ?, trust = ?, updated_at = ? WHERE id = ?`, v, newTrust, echo && !added.length ? e.updated_at : now, id); // an echo doesn't make it fresher
       sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, e.status, e.body, o.agent,
-        `corroborated by ${o.agent} (${o.session}, step ${o.step ?? 0}): "${input.title}" (${j.judge}, ${j.confidence.toFixed(2)})`, now);
+        `${echo ? "echoed" : "corroborated"} by ${o.agent} (${o.session}, step ${o.step ?? 0}): "${input.title}" (${j.judge}, ${j.confidence.toFixed(2)})${echo ? "; that session had already recalled it, so it isn't counted" : ""}`, now);
     });
     await this.resign(id);
     return this.get(id)!;
+  }
+
+  /**
+   * The trust an entry has from what stands behind it now. `reviewed` stays: only a person's review
+   * grants it. Otherwise `sourced` if it has a source, a parent of its own, or a counted
+   * corroboration with a parent that still stands; else `unverified`. A parent derived from the
+   * entry itself can't hold it up. Corroborations from before parents were recorded (NULL) keep
+   * the trust they gave, because nothing says what it rested on.
+   */
+  private standingTrust(id: string, current: TrustTier): TrustTier {
+    if (current === "reviewed") return current;
+    const sql = this.ctx.storage.sql;
+    const any = (q: string, ...args: unknown[]) => sql.exec(q, ...args).toArray().length > 0;
+    if (any(`SELECT 1 FROM entry_sources WHERE entry = ? LIMIT 1`, id) || any(`SELECT 1 FROM entry_parents WHERE entry = ? LIMIT 1`, id)) return "sourced";
+    const counted = sql.exec(`SELECT trust, parents FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL AND IFNULL(echo, 0) = 0`, id).toArray() as { trust: TrustTier | null; parents: string | null }[];
+    if (counted.some((c) => c.parents === null && (c.trust === "sourced" || c.trust === "reviewed"))) return "sourced";
+    const parents = counted.flatMap((c) => JSON.parse(c.parents ?? "[]") as string[]);
+    if (!parents.length) return "unverified";
+    const own = new Set(this.descendants([id]));
+    const stands = (p: string) => {
+      const status = (sql.exec(`SELECT status FROM entries WHERE id = ?`, p).toArray()[0] as any)?.status as Status | undefined;
+      return !!status && !FALLEN.includes(status);
+    };
+    return parents.some((p) => !own.has(p) && stands(p)) ? "sourced" : "unverified";
+  }
+
+  // These memories fell, or came back: work out again the trust of every entry a corroboration
+  // derived from them supports. Its status doesn't change, because the entry was written without
+  // them; only what they lent it does.
+  private retrust(parents: string[], actor: string, note: string, now: number): Retrusted[] {
+    const sql = this.ctx.storage.sql;
+    const out: Retrusted[] = [];
+    const held = sql.exec(
+      `SELECT DISTINCT c.entry AS id FROM corroborations c, json_each(c.parents) p WHERE c.withdrawn_at IS NULL AND IFNULL(c.echo, 0) = 0 AND p.value IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(parents),
+    ).toArray() as { id: string }[];
+    for (const { id } of held) {
+      const e = sql.exec(`SELECT version, status, body, trust FROM entries WHERE id = ?`, id).toArray()[0] as any;
+      if (!e) continue;
+      const trust = this.standingTrust(id, e.trust);
+      if (trust === e.trust) continue;
+      const v = Number(e.version) + 1;
+      sql.exec(`UPDATE entries SET trust = ?, version = ?, updated_at = ? WHERE id = ?`, trust, v, now, id);
+      sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, e.status, e.body, actor, `trust ${e.trust} -> ${trust}: a parent of its corroboration changed (${note})`, now);
+      this.unsigned.add(id);
+      out.push({ entry: id, trust: { from: e.trust, to: trust } });
+    }
+    return out;
   }
 
   // Judge a pair or a batch without storing anything (used by the eval harness).
@@ -423,11 +486,13 @@ export class Scope extends DurableObject<ScopeEnv> {
 
   // The signed form covers what a reader relies on: content, origin, sources, lineage, and the
   // memory's kind, status and trust, so a signature stops matching if any of them is changed.
+  // A corroboration's parents and echo mark are signed when it has them, so signatures made before
+  // they were recorded still match.
   private canonical(e: Entry) {
     return JSON.stringify({
       id: e.id, kind: e.kind, title: e.title, body: e.body, status: e.status, trust: e.trust, origin: e.origin, derivation: e.derivation,
       sources: e.sources.map((s) => ({ uri: s.uri, hash: s.hash ?? null })), parents: e.parents,
-      ...(e.corroborations?.length ? { corroborations: e.corroborations.map((c) => ({ agent: c.agent, session: c.session, step: c.step, at: c.at })) } : {}),
+      ...(e.corroborations?.length ? { corroborations: e.corroborations.map((c) => ({ agent: c.agent, session: c.session, step: c.step, at: c.at, ...(c.parents.length ? { parents: c.parents } : {}), ...(c.echo ? { echo: true } : {}) })) } : {}),
     });
   }
 
@@ -753,10 +818,13 @@ export class Scope extends DurableObject<ScopeEnv> {
     return { entries, next };
   }
 
-  private setStatus(ids: string[], status: Status, actor: string, note: string) {
+  // Every status change goes through here, so the trust a memory lent through a corroboration
+  // follows it whichever way it falls. `retrusted` collects the entries whose trust that changed.
+  private setStatus(ids: string[], status: Status, actor: string, note: string, retrusted: Retrusted[] = []) {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     const changed: string[] = [];
+    const lending: string[] = []; // went from standing to fallen, or back
     this.ctx.storage.transactionSync(() => {
       for (const id of ids) {
         const e = sql.exec(`SELECT version, status, body FROM entries WHERE id = ?`, id).toArray()[0] as any;
@@ -766,7 +834,9 @@ export class Scope extends DurableObject<ScopeEnv> {
         sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, id, v, status, e.body, actor, note, now);
         changed.push(id);
         this.unsigned.add(id);
+        if (FALLEN.includes(status) !== FALLEN.includes(e.status)) lending.push(id);
       }
+      if (lending.length) retrusted.push(...this.retrust(lending, actor, note, now));
     });
     return changed;
   }
@@ -814,7 +884,8 @@ export class Scope extends DurableObject<ScopeEnv> {
       .toArray() as any[];
   }
 
-  // Remove by source: quarantine everything that cites it, plus everything derived from that.
+  // Remove by source: quarantine everything that cites it, plus everything derived from that. A
+  // memory that only drew trust from one of those, through a corroboration, loses that trust.
   async removeBySource(uri: string, actor: string) {
     this.init();
     const sql = this.ctx.storage.sql;
@@ -823,9 +894,10 @@ export class Scope extends DurableObject<ScopeEnv> {
       .toArray()
       .map((r: any) => r.id as string);
     const affected = this.descendants(direct);
-    const changed = this.setStatus(affected, "quarantined", actor, `source removed: ${uri}`);
+    const retrusted: Retrusted[] = [];
+    const changed = this.setStatus(affected, "quarantined", actor, `source removed: ${uri}`, retrusted);
     await this.signPending();
-    return { source: uri, direct, affected, quarantined: changed, recalledBy: this.sessionsThatRecalled(affected) };
+    return { source: uri, direct, affected, quarantined: changed, retrusted, recalledBy: this.sessionsThatRecalled(affected) };
   }
 
   // Roll back a session: quarantine what it wrote, plus anything derived from it.
@@ -833,10 +905,12 @@ export class Scope extends DurableObject<ScopeEnv> {
     this.init();
     const written = this.ctx.storage.sql.exec(`SELECT id FROM entries WHERE origin_session = ?`, session).toArray().map((r: any) => r.id as string);
     const affected = this.descendants(written);
-    const changed = this.setStatus(affected, "quarantined", actor, `session rolled back: ${session}`);
+    // Its corroborations first, so a memory they lifted is reported once, as withdrawn.
     const withdrawn = this.withdrawCorroborations(session, actor);
+    const retrusted: Retrusted[] = [];
+    const changed = this.setStatus(affected, "quarantined", actor, `session rolled back: ${session}`, retrusted);
     await this.signPending();
-    return { session, written, affected, quarantined: changed, withdrawn, recalledBy: this.sessionsThatRecalled(affected) };
+    return { session, written, affected, quarantined: changed, withdrawn, retrusted, recalledBy: this.sessionsThatRecalled(affected) };
   }
 
   /**
@@ -857,7 +931,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       for (const entry of [...new Set(rows.map((r) => r.entry as string))]) {
         const e = sql.exec(`SELECT version, status, body, trust FROM entries WHERE id = ?`, entry).toArray()[0] as any;
         if (!e) continue;
-        const standing = sql.exec(`SELECT sources, trust FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL`, entry).toArray() as any[];
+        const standing = sql.exec(`SELECT sources FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL`, entry).toArray() as any[];
         const stillCited = new Set(standing.flatMap((c) => (JSON.parse(c.sources) as SourceRef[]).map((x) => `${x.uri}@${x.hash ?? "unhashed"}`)));
         const unlinked: string[] = [];
         for (const r of rows.filter((x) => x.entry === entry && x.added_sources)) {
@@ -867,12 +941,7 @@ export class Scope extends DurableObject<ScopeEnv> {
             unlinked.push(sid);
           }
         }
-        let trust: TrustTier = e.trust;
-        if (trust !== "reviewed") {
-          const hasSources = sql.exec(`SELECT 1 FROM entry_sources WHERE entry = ? LIMIT 1`, entry).toArray().length > 0;
-          const hasParents = sql.exec(`SELECT 1 FROM entry_parents WHERE entry = ? LIMIT 1`, entry).toArray().length > 0;
-          trust = hasSources || hasParents || standing.some((c) => c.trust === "sourced" || c.trust === "reviewed") ? "sourced" : "unverified";
-        }
+        const trust = this.standingTrust(entry, e.trust);
         const v = Number(e.version) + 1;
         sql.exec(`UPDATE entries SET trust = ?, version = ?, updated_at = ? WHERE id = ?`, trust, v, now, entry);
         sql.exec(`INSERT INTO entry_versions VALUES (?, ?, ?, ?, ?, ?, ?)`, entry, v, e.status, e.body, actor,
@@ -916,7 +985,7 @@ export class Scope extends DurableObject<ScopeEnv> {
       })(),
       // Withdrawn corroborations (their session was rolled back) no longer count and aren't shown here.
       corroborations: (sql.exec(`SELECT * FROM corroborations WHERE entry = ? AND withdrawn_at IS NULL ORDER BY n`, id).toArray() as any[]).map(
-        (c): Corroboration => ({ agent: c.agent, session: c.session, supervisor: c.supervisor, step: c.step, sources: JSON.parse(c.sources), judge: c.judge, confidence: c.confidence, at: c.at }),
+        (c): Corroboration => ({ agent: c.agent, session: c.session, supervisor: c.supervisor, step: c.step, sources: JSON.parse(c.sources), parents: JSON.parse(c.parents ?? "[]"), ...(c.echo ? { echo: true } : {}), judge: c.judge, confidence: c.confidence, at: c.at }),
       ),
       unsure: this.unsureFor(id),
       superseded_by: e.status === "superseded"
@@ -1071,7 +1140,7 @@ export class Scope extends DurableObject<ScopeEnv> {
     for (const r of raw.relations) {
       out.push({ at: r.at, kind: "judged", entry: r.a, other: r.b, title: t(r.a), otherTitle: t(r.b), relation: r.relation, confidence: r.confidence, judge: r.judge, action: r.action });
     }
-    for (const c of raw.corroborations) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence });
+    for (const c of raw.corroborations) out.push({ at: c.at, kind: "corroborated", entry: c.entry, title: t(c.entry), actor: c.agent, session: c.session, judge: c.judge, confidence: c.confidence, ...(c.echo ? { echo: true } : {}) });
     for (const u of raw.unsure) {
       out.push({ at: u.at, kind: "unsure", entry: u.entry, other: u.other, title: t(u.entry), otherTitle: t(u.other), relation: u.first_rel, confidence: u.first_conf, judge: u.first_judge, second: u.second_rel ? { relation: u.second_rel, confidence: u.second_conf, judge: u.second_judge } : null, status: u.status, decision: u.decision });
     }

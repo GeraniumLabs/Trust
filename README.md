@@ -159,7 +159,7 @@ No route ever returns a space's key, and a leaked key forges memories in its own
 | GET | `why/:scope/:id` | either | Chain back through parents to sources |
 | GET | `impact/:scope/:id` | either | Derived memories, recalling sessions, changes merged after the recall |
 | GET | `history/:scope/:id` | either | Every version of a memory |
-| POST | `remove-source` | admin | Quarantine everything a source taught, transitively |
+| POST | `remove-source` | admin | Quarantine everything a source taught, transitively. A memory that only drew trust from one of those, through a corroboration, stays active and has its trust worked out again (`retrusted`) |
 | POST | `rollback` | admin | Quarantine everything a session wrote, and withdraw its corroborations of other memories (their sources unlinked, trust worked out again, re-signed) |
 | POST | `promote` | admin | De-identify a memory and open a review |
 | GET | `reviews?after=&limit=` | admin | Promotion reviews, oldest first, a page at a time (paged list, below) |
@@ -199,7 +199,7 @@ On every write, the Scope finds up to five similar memories of the same kind and
 
 | Relation | What Trust does |
 | --- | --- |
-| duplicate | No new entry. The write's origin and sources are added to the existing memory as a corroboration, the version bumps, and the memory is re-signed |
+| duplicate | No new entry. The write's origin, sources and parents are added to the existing memory as a corroboration, the version bumps, and the memory is re-signed. Its parents lend `sourced` trust only while one of them stands (not quarantined or retracted). If the session had already recalled the memory, the corroboration is marked `echo`: it isn't a witness and its parents lend nothing, though a new source it cites still counts |
 | contradicts (other session) | Both memories become `contested` and a conflict opens for review |
 | supersedes | The older memory becomes `superseded` and ranks last in recall. A write with lower trust than the memory it would replace opens a review instead |
 | refines, unrelated | Logged only |
@@ -239,6 +239,7 @@ Agents connect to `/mcp/:space` (MCP over streamable HTTP, JSON responses) with 
 - A changed source flags what it taught as stale, transitively.
 - Walls pause live sessions on their next call.
 - A duplicate write becomes corroboration (origin and sources kept, entry re-signed); a write that adds a figure is never merged.
+- Trust a corroboration's parents lent goes when they are quarantined or retracted; a recalled memory saved back is an echo and lends none.
 - A sourced change supersedes the old memory and recall ranks the new one first; an unsourced write can't retire a sourced memory.
 - Every judgment is logged with the judge that made it.
 - An unsure judgment takes no action and returns a note to the agent; the agent's `relate` decision is applied with the same rules and closes the note.

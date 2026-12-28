@@ -132,4 +132,16 @@ export const SCOPE_MIGRATIONS: Migration[] = [
       sql.exec(`CREATE INDEX IF NOT EXISTS corroborations_session ON corroborations (session)`);
     },
   },
+  {
+    version: 3,
+    name: "corroborations keep their parents, and echoes are marked (task #42)",
+    up(sql) {
+      // parents: the memories the corroborating write was derived from (JSON ids; NULL on rows
+      // written before this, whose parents were never recorded). echo: 1 when the write's session
+      // had already recalled the memory, so it isn't an independent witness.
+      for (const [col, type] of [["parents", "TEXT"], ["echo", "INTEGER"]]) {
+        if (!hasColumn(sql, "corroborations", col)) sql.exec(`ALTER TABLE corroborations ADD COLUMN ${col} ${type}`);
+      }
+    },
+  },
 ];

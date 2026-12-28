@@ -146,7 +146,7 @@
     for (const r of data.receipts) recalls.set(r.entry, (recalls.get(r.entry) ?? 0) + Number(r.times));
     const why = staleReasons();
     $("mems").innerHTML = list.map((e) => {
-      const n = recalls.get(e.id) ?? 0, agree = e.corroborations?.length ?? 0;
+      const n = recalls.get(e.id) ?? 0, agree = (e.corroborations ?? []).filter((c) => !c.echo).length;
       return `<li class="mem ${e.status}${selected === e.id ? " sel" : ""}" data-id="${esc(e.id)}" tabindex="0" role="button" aria-label="${esc(e.title)}">
         <p class="t"><span>${esc(e.title)}</span>${e.status === "stale" ? "" : statusChip(e.status)}</p>
         <p class="b">${esc(e.body)}</p>
@@ -274,7 +274,7 @@
         ${e.sources.length ? `<ul>${e.sources.map((s) => `<li><code>${esc(s.uri)}</code>${s.hash ? ` at <code>${esc(String(s.hash).slice(0, 7))}</code>` : ""}</li>`).join("")}</ul>` : `<p>It cites no sources.</p>`}
         ${e.status === "stale" ? `<span class="tape">Stale: ${esc(staleReasons().get(e.id) ?? "a source changed")}</span>` : ""}
       </div>
-      ${e.corroborations?.length ? `<h3>Others who said the same</h3><ul>${e.corroborations.map((c) => `<li>${esc(c.agent)}, ${when(c.at)}${c.judge ? ` (merged by the ${esc(c.judge)} judge)` : ""}</li>`).join("")}</ul>` : ""}
+      ${e.corroborations?.length ? `<h3>Others who said the same</h3><ul>${e.corroborations.map((c) => `<li>${esc(c.agent)}, ${when(c.at)}${c.judge ? ` (merged by the ${esc(c.judge)} judge)` : ""}${c.echo ? ". Not counted: it had already recalled this memory" : ""}</li>`).join("")}</ul>` : ""}
       ${related.length ? `<h3>Related memories</h3><ul>${related.join("")}</ul>` : ""}
       <h3>Recalled</h3>
       ${recalls.length ? `<ul>${recalls.map((r) => `<li>${esc(sessionAgent(r.session))} recalled it ${r.times} ${Number(r.times) === 1 ? "time" : "times"}, first ${when(r.first_at)}</li>`).join("")}</ul>` : `<p>No agent has recalled it yet.</p>`}
@@ -344,7 +344,7 @@
     switch (x.kind) {
       case "write": return `${esc(who)} wrote ${t(x.entry, x.title)}`;
       case "recall": return `${esc(agentOfSession(x.session) ?? "An agent")} recalled ${t(x.entry, x.title)}${x.rank ? ` <span class="q">(result ${Number(x.rank)})</span>` : ""}`;
-      case "corroborated": return `${esc(who)} said the same as ${t(x.entry, x.title)}, so the judge kept one memory and added ${esc(who)} as agreeing`;
+      case "corroborated": return x.echo ? `${esc(who)} saved ${t(x.entry, x.title)} back after recalling it, so it isn't counted as agreeing` : `${esc(who)} said the same as ${t(x.entry, x.title)}, so the judge kept one memory and added ${esc(who)} as agreeing`;
       case "judged": {
         const what = { merged: "merged them", conflict: "opened a conflict", superseded: "marked the older one replaced" }[x.action] ?? esc(x.action);
         const other = String(x.entry).startsWith("merged:") ? t(x.other, x.otherTitle) : `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)}`;
@@ -389,7 +389,7 @@
     for (const e of data.events) if (e.kind === "session_end") { const sid = /^(s-\d+)/.exec(e.detail ?? "")?.[1]; if (sid) endAt.set(sid, e.at); }
     const events = data.events.filter((x) => {
       if (x.kind === "admin" && x.action === "remember") return false; // the corroborated row says it
-      if (x.kind === "status" && x.status === "active" && /^corroborated/.test(x.detail ?? "")) return false;
+      if (x.kind === "status" && x.status === "active" && /^(corroborated|echoed)/.test(x.detail ?? "")) return false;
       const k = kindOf(x.kind);
       if (!k || !actFilter.kinds.has(k)) return false;
       if (actFilter.agent) { const l = laneOf(x, lanes); return l > 0 && lanes[l - 1].agent === actFilter.agent; }

@@ -51,7 +51,7 @@ await test("a new Registry and a new Scope get every table and the latest versio
   assert.equal(S.migrate(scope, S.SCOPE_MIGRATIONS), S.SCOPE_MIGRATIONS.length);
   for (const t of ["entries", "entry_versions", "sources", "receipts", "relations", "tombstones"]) assert.ok(tables(scope).includes(t), t);
   assert.equal(version(scope), S.SCOPE_MIGRATIONS.length);
-  for (const c of ["trust", "added_sources", "withdrawn_at", "withdrawn_by"]) assert.ok(columns(scope, "corroborations").includes(c), c);
+  for (const c of ["trust", "added_sources", "withdrawn_at", "withdrawn_by", "parents", "echo"]) assert.ok(columns(scope, "corroborations").includes(c), c);
 });
 
 await test("a Scope at version 1 gets the corroboration columns, its rows kept", async () => {
@@ -60,8 +60,8 @@ await test("a Scope at version 1 gets the corroboration columns, its rows kept",
   st.db.exec(`INSERT INTO corroborations (entry, agent, session, sources, at) VALUES ('m-1', 'a', 's-1', '[]', 1)`);
   S.migrate(st, S.SCOPE_MIGRATIONS);
   assert.equal(version(st), S.SCOPE_MIGRATIONS.length);
-  const row = st.db.prepare(`SELECT entry, trust, added_sources, withdrawn_at FROM corroborations`).get();
-  assert.deepEqual({ ...row }, { entry: "m-1", trust: null, added_sources: null, withdrawn_at: null });
+  const row = st.db.prepare(`SELECT entry, trust, added_sources, withdrawn_at, parents, echo FROM corroborations`).get();
+  assert.deepEqual({ ...row }, { entry: "m-1", trust: null, added_sources: null, withdrawn_at: null, parents: null, echo: null });
 });
 
 await test("a Registry from before versioning (no version, no prefix column) is migrated in place", async () => {

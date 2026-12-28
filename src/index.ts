@@ -102,6 +102,9 @@ function findSecret(...texts: string[]) {
   return SECRET_PATTERNS.find(([, re]) => re.test(t))?.[0] ?? null;
 }
 
+// For the audit: the memories that lost trust a removed memory lent them.
+const loweredTrust = (r: { entry: string }[]) => (r.length ? `; trust lowered on ${r.map((x) => x.entry).join(", ")}` : "");
+
 // A change counts as influenced only if it was merged after the session first recalled the memory.
 function influenced(recalledBy: any[], changes: any[]) {
   const first = new Map<string, number>();
@@ -565,7 +568,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
             derivation: derivation as Derivation,
             origin: { agent: s.agent, session: s.id, supervisor: s.supervisor, step: Number(body.step ?? 0) },
           });
-          if (entry.deduped) await reg.logEvent(s.agent, "remember", scope, "merged", `duplicate of ${entry.id}; added as corroboration (${entry.deduped.judge})`);
+          if (entry.deduped) await reg.logEvent(s.agent, "remember", scope, "merged", `duplicate of ${entry.id}; ${entry.deduped.echo ? "an echo: this session had already recalled it" : "added as corroboration"} (${entry.deduped.judge})`);
           return json(entry);
         }
 
@@ -630,7 +633,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).removeBySource(body.uri, "admin");
           const sessions = [...new Set(out.recalledBy.map((r: any) => r.session as string))];
-          await reg.logEvent("admin", "remove_source", body.scope, "ok", `${body.uri}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
+          await reg.logEvent("admin", "remove_source", body.scope, "ok", `${body.uri}: quarantined ${out.quarantined.join(", ") || "nothing"}${loweredTrust(out.retrusted)}`);
           return json({ ...out, changes: influenced(out.recalledBy, await reg.changesFor(sessions)) });
         }
 
@@ -638,7 +641,7 @@ async function route(req: Request, env: Env, via: Via): Promise<Response> {
           { const denied = needAdmin(); if (denied) return denied; }
           { const bad = requireScope(body.scope); if (bad) return bad; }
           const out = await scopeStub(body.scope).rollbackSession(body.session, "admin");
-          await reg.logEvent("admin", "rollback_session", body.scope, "ok", `${body.session}: quarantined ${out.quarantined.join(", ") || "nothing"}`);
+          await reg.logEvent("admin", "rollback_session", body.scope, "ok", `${body.session}: quarantined ${out.quarantined.join(", ") || "nothing"}${loweredTrust(out.retrusted)}`);
           return json(out);
         }
 
