@@ -1,0 +1,9 @@
+// A stand-in for the operator's own Worker, for local runs and CI: it reaches Trust's Operator
+// entrypoint over a service binding, the only way to get operator powers. scripts/ci.sh starts it
+// next to Trust; requests to it go straight to that entrypoint.
+{
+  "name": "trust-operator-harness",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "services": [{ "binding": "TRUST", "service": "trust", "entrypoint": "Operator" }]
+}

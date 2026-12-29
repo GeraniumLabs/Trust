@@ -26,6 +26,7 @@
   const clock = (t) => new Date(t).toLocaleTimeString([], matchMedia("(max-width: 860px)").matches ? { hour: "numeric", minute: "2-digit" } : { hour: "numeric", minute: "2-digit", second: "2-digit" });
 
   // ---------- loading ----------
+  const MAX_PAGES = 20; // graph pages per scope (500 memories each) before the page stops loading
   async function get(path) {
     const r = await fetch(`/api/spaces/${id}${path}`, { headers: key ? { authorization: `Bearer ${key}` } : {} });
     if (r.status === 401 || r.status === 403) throw Object.assign(new Error("denied"), { denied: true });
@@ -38,10 +39,19 @@
     try {
       const [info, graph, act] = await Promise.all([get(""), get("/graph"), get("/activity")]);
       const entries = [], relations = [], conflicts = [], receipts = [];
-      for (const g of Object.values(graph.graphs)) {
-        entries.push(...g.entries); relations.push(...g.relations); conflicts.push(...g.conflicts); receipts.push(...g.receipts);
-      }
-      data = { info, entries, byId: new Map(entries.map((e) => [e.id, e])), relations, conflicts, receipts, events: act.events, sessions: act.sessions };
+      const add = (g) => { entries.push(...g.entries); relations.push(...g.relations); conflicts.push(...g.conflicts); receipts.push(...g.receipts); };
+      // The graph comes a page of memories per scope at a time: follow each scope's `next`, up to
+      // MAX_PAGES pages, so a very large space still opens and says it is showing only part.
+      let partial = false;
+      await Promise.all(Object.entries(graph.graphs).map(async ([scope, g]) => {
+        add(g);
+        for (let n = 1; g.next; n++) {
+          if (n >= MAX_PAGES) { partial = true; break; }
+          g = (await get(`/graph?scope=${encodeURIComponent(scope)}&after=${encodeURIComponent(g.next)}`)).graphs[scope];
+          add(g);
+        }
+      }));
+      data = { info, entries, byId: new Map(entries.map((e) => [e.id, e])), relations, conflicts, receipts, events: act.events, sessions: act.sessions, partial };
       $("keyform").hidden = true;
       render();
     } catch (e) {
@@ -74,6 +84,7 @@
     $("summary").textContent = entries.length
       ? `${entries.length} ${entries.length === 1 ? "memory" : "memories"} from ${agents.size} ${agents.size === 1 ? "agent" : "agents"}${parts.length ? `. ${parts.join(", ")}.` : ", all active."}`
       : "No memories yet. They appear here as agents write them.";
+    if (data.partial) $("summary").textContent += ` Showing the oldest ${entries.length} memories; export the space to see the rest.`;
     buildMemoryControls();
     buildActivityControls();
     route();
@@ -135,7 +146,7 @@
     for (const r of data.receipts) recalls.set(r.entry, (recalls.get(r.entry) ?? 0) + Number(r.times));
     const why = staleReasons();
     $("mems").innerHTML = list.map((e) => {
-      const n = recalls.get(e.id) ?? 0, agree = e.corroborations?.length ?? 0;
+      const n = recalls.get(e.id) ?? 0, agree = (e.corroborations ?? []).filter((c) => !c.echo).length;
       return `<li class="mem ${e.status}${selected === e.id ? " sel" : ""}" data-id="${esc(e.id)}" tabindex="0" role="button" aria-label="${esc(e.title)}">
         <p class="t"><span>${esc(e.title)}</span>${e.status === "stale" ? "" : statusChip(e.status)}</p>
         <p class="b">${esc(e.body)}</p>
@@ -198,7 +209,7 @@
     }
     // Arcs on the right: contradictions, supersessions, and pairs the judge wasn't sure about.
     const pairs = [];
-    for (const c of data.conflicts) pairs.push({ a: c.a, b: c.b, cls: "conflict", label: c.status === "open" ? "conflict" : c.resolution ?? "resolved" });
+    for (const c of data.conflicts) if (c.b) pairs.push({ a: c.a, b: c.b, cls: "conflict", label: c.status === "open" ? "conflict" : c.resolution ?? "resolved" });
     for (const e of data.entries) if (e.superseded_by) pairs.push({ a: e.superseded_by, b: e.id, cls: "supersedes", label: "replaces" });
     const seen = new Set();
     for (const e of data.entries) for (const u of e.unsure ?? []) {
@@ -248,7 +259,7 @@
     const history = data.events.filter((x) => x.entry === entryId || x.other === entryId).sort((a, b) => a.at - b.at);
     const link = (oid) => `<button class="rel" data-open="${esc(oid)}">${esc(data.byId.get(oid)?.title ?? oid)}</button>`;
     const related = [
-      ...data.conflicts.filter((c) => c.a === entryId || c.b === entryId).map((c) => `<li>${glyph("contested", "k-contested")} Contradicts ${link(c.a === entryId ? c.b : c.a)}${c.status === "open" ? ", waiting for a person to decide" : `, ${esc(c.resolution ?? "resolved")}`}</li>`),
+      ...data.conflicts.filter((c) => c.a === entryId || c.b === entryId).map((c) => `<li>${glyph("contested", "k-contested")} ${c.b ? `Contradicts ${link(c.a === entryId ? c.b : c.a)}` : `Flagged: ${esc(c.reason)}`}${c.status === "open" ? ", waiting for a person to decide" : `, ${esc(c.resolution ?? "resolved")}`}</li>`),
       ...(e.superseded_by ? [`<li>${glyph("superseded", "k-superseded")} Replaced by ${link(e.superseded_by)}</li>`] : []),
       ...data.entries.filter((x) => x.superseded_by === entryId).map((x) => `<li>${glyph("superseded", "k-superseded")} Replaces ${link(x.id)}</li>`),
       ...(e.unsure ?? []).map((u) => `<li>${glyph("unsure", "k-judge")} The judge wasn't sure how this relates to ${link(u.entry === entryId ? u.with : u.entry)} (${esc(u.first?.relation ?? "?")}, ${Math.round((u.first?.confidence ?? 0) * 100)}% sure)${u.status === "open" ? "; the agent was told and decides" : `; ${esc(u.decision ?? "decided")}`}</li>`),
@@ -263,7 +274,7 @@
         ${e.sources.length ? `<ul>${e.sources.map((s) => `<li><code>${esc(s.uri)}</code>${s.hash ? ` at <code>${esc(String(s.hash).slice(0, 7))}</code>` : ""}</li>`).join("")}</ul>` : `<p>It cites no sources.</p>`}
         ${e.status === "stale" ? `<span class="tape">Stale: ${esc(staleReasons().get(e.id) ?? "a source changed")}</span>` : ""}
       </div>
-      ${e.corroborations?.length ? `<h3>Others who said the same</h3><ul>${e.corroborations.map((c) => `<li>${esc(c.agent)}, ${when(c.at)}${c.judge ? ` (merged by the ${esc(c.judge)} judge)` : ""}</li>`).join("")}</ul>` : ""}
+      ${e.corroborations?.length ? `<h3>Others who said the same</h3><ul>${e.corroborations.map((c) => `<li>${esc(c.agent)}, ${when(c.at)}${c.judge ? ` (merged by the ${esc(c.judge)} judge)` : ""}${c.echo ? ". Not counted: it had already recalled this memory" : ""}</li>`).join("")}</ul>` : ""}
       ${related.length ? `<h3>Related memories</h3><ul>${related.join("")}</ul>` : ""}
       <h3>Recalled</h3>
       ${recalls.length ? `<ul>${recalls.map((r) => `<li>${esc(sessionAgent(r.session))} recalled it ${r.times} ${Number(r.times) === 1 ? "time" : "times"}, first ${when(r.first_at)}</li>`).join("")}</ul>` : `<p>No agent has recalled it yet.</p>`}
@@ -333,14 +344,14 @@
     switch (x.kind) {
       case "write": return `${esc(who)} wrote ${t(x.entry, x.title)}`;
       case "recall": return `${esc(agentOfSession(x.session) ?? "An agent")} recalled ${t(x.entry, x.title)}${x.rank ? ` <span class="q">(result ${Number(x.rank)})</span>` : ""}`;
-      case "corroborated": return `${esc(who)} said the same as ${t(x.entry, x.title)}, so the judge kept one memory and added ${esc(who)} as agreeing`;
+      case "corroborated": return x.echo ? `${esc(who)} saved ${t(x.entry, x.title)} back after recalling it, so it isn't counted as agreeing` : `${esc(who)} said the same as ${t(x.entry, x.title)}, so the judge kept one memory and added ${esc(who)} as agreeing`;
       case "judged": {
         const what = { merged: "merged them", conflict: "opened a conflict", superseded: "marked the older one replaced" }[x.action] ?? esc(x.action);
         const other = String(x.entry).startsWith("merged:") ? t(x.other, x.otherTitle) : `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)}`;
         return `The judge found ${x.relation === "duplicate" ? "a duplicate of" : x.relation === "contradicts" ? "a contradiction between" : `${esc(x.relation)}:`} ${other} and ${what}${pct(x.confidence)}`;
       }
       case "unsure": return `The judge wasn't sure how ${t(x.entry, x.title)} relates to ${t(x.other, x.otherTitle)}${pct(x.confidence)}, so it told the agent${x.second ? ` and asked a second judge, who said ${esc(x.second.relation)}${pct(x.second.confidence)}` : ""}`;
-      case "conflict": return `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)} contradict each other${x.status === "open" ? "; a person decides" : `; ${esc(x.resolution ?? "resolved")}`}`;
+      case "conflict": return `${x.other ? `${t(x.entry, x.title)} and ${t(x.other, x.otherTitle)} contradict each other` : `${t(x.entry, x.title)} was flagged for review: ${esc(x.detail ?? "")}`}${x.status === "open" ? "; a person decides" : `; ${esc(x.resolution ?? "resolved")}`}`;
       case "status": {
         if (x.status === "active") return `${t(x.entry, x.title)} was updated${x.detail ? `: ${esc(x.detail)}` : ""}`;
         const sc = /^source changed: (.*) is now (\w+)/.exec(x.detail ?? "");
@@ -378,7 +389,7 @@
     for (const e of data.events) if (e.kind === "session_end") { const sid = /^(s-\d+)/.exec(e.detail ?? "")?.[1]; if (sid) endAt.set(sid, e.at); }
     const events = data.events.filter((x) => {
       if (x.kind === "admin" && x.action === "remember") return false; // the corroborated row says it
-      if (x.kind === "status" && x.status === "active" && /^corroborated/.test(x.detail ?? "")) return false;
+      if (x.kind === "status" && x.status === "active" && /^(corroborated|echoed)/.test(x.detail ?? "")) return false;
       const k = kindOf(x.kind);
       if (!k || !actFilter.kinds.has(k)) return false;
       if (actFilter.agent) { const l = laneOf(x, lanes); return l > 0 && lanes[l - 1].agent === actFilter.agent; }

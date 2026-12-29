@@ -240,22 +240,27 @@ export function parseSystemOne(resp: any, n: number, judge: string, ms: number):
   });
 }
 
-const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> => {
+const withTimeout = <T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> => {
+  const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, rej) => (timer = setTimeout(() => rej(new Error(`timed out after ${ms} ms`)), ms)));
-  return Promise.race([p, timeout]).finally(() => timer && clearTimeout(timer));
+  const timeout = new Promise<never>((_, rej) => (timer = setTimeout(() => {
+    const err = new Error(`timed out after ${ms} ms`);
+    ac.abort(err);
+    rej(err);
+  }, ms)));
+  return Promise.race([fn(ac.signal), timeout]).finally(() => timer && clearTimeout(timer));
 };
 
 abstract class ModelJudge implements Judge {
   abstract name: string;
   constructor(protected timeoutMs: number, private fallback = new HeuristicJudge()) {}
-  protected abstract call(body: unknown): Promise<unknown>;
+  protected abstract call(body: unknown, signal?: AbortSignal): Promise<unknown>;
   protected abstract selector(): string;
   async judge(newer: MemoryText, older: MemoryText[]): Promise<Judgment[]> {
     if (!older.length) return [];
     const t0 = Date.now();
     try {
-      const resp = await withTimeout(this.call(systemOneRequest(this.selector(), newer, older)), this.timeoutMs);
+      const resp = await withTimeout((signal) => this.call(systemOneRequest(this.selector(), newer, older), signal), this.timeoutMs);
       return parseSystemOne(resp, Math.min(older.length, 64), this.name, Date.now() - t0);
     } catch (err) {
       const reason = `${this.name} failed: ${(err as Error).message}`;
@@ -287,12 +292,13 @@ export class SystemOneJudge extends ModelJudge {
   protected selector() {
     return this.model;
   }
-  protected async call(body: unknown) {
+  protected async call(body: unknown, signal?: AbortSignal) {
     const url = `${this.baseUrl.replace(/\/+$/, "").replace(/\/v1\/systemone$/, "")}/v1/systemone`;
     const r = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", ...(this.key ? { authorization: `Bearer ${this.key}` } : {}) },
       body: JSON.stringify(body),
+      signal,
     });
     // Keep the start of the error body: providers name the bad field or model there.
     if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text().catch(() => "")).slice(0, 200)}`);
@@ -347,13 +353,109 @@ export function makeJudge(env: JudgeEnv): Judge {
 // missing binding or URL can't silently turn a model run into a heuristic run.
 export function resolveJudge(env: JudgeEnv): { judge: Judge; requested: string; warning: string | null } {
   const mode = (env.TRUST_JUDGE || "auto").toLowerCase();
-  const timeout = env.TRUST_JUDGE_TIMEOUT_MS ? Number(env.TRUST_JUDGE_TIMEOUT_MS) : undefined;
+  let timeout: number | undefined;
+  let timeoutWarning: string | null = null;
+  if (env.TRUST_JUDGE_TIMEOUT_MS !== undefined && env.TRUST_JUDGE_TIMEOUT_MS !== "") {
+    const parsed = Number(env.TRUST_JUDGE_TIMEOUT_MS);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      timeoutWarning = `Invalid TRUST_JUDGE_TIMEOUT_MS "${env.TRUST_JUDGE_TIMEOUT_MS}"; using default timeout.`;
+    } else {
+      timeout = parsed;
+    }
+  }
   const pick = (judge: Judge, warning: string | null = null) => ({ judge, requested: mode, warning });
-  if (mode === "heuristic") return pick(new HeuristicJudge());
-  if ((mode === "workers-ai" || mode === "auto") && env.AI) return pick(new WorkersAIJudge(env.AI, env.TRUST_JUDGE_MODEL || "@cf/cloudflare/clef-flash", timeout ?? 1500));
-  if ((mode === "systemone" || mode === "auto") && env.TRUST_JUDGE_URL) return pick(new SystemOneJudge(env.TRUST_JUDGE_URL, env.TRUST_JUDGE_MODEL || "kev-4b", env.TRUST_JUDGE_KEY, timeout ?? 5000));
+  if (mode === "heuristic") return pick(new HeuristicJudge(), timeoutWarning);
+  if ((mode === "workers-ai" || mode === "auto") && env.AI) return pick(new WorkersAIJudge(env.AI, env.TRUST_JUDGE_MODEL || "@cf/cloudflare/clef-flash", timeout ?? 1500), timeoutWarning);
+  if ((mode === "systemone" || mode === "auto") && env.TRUST_JUDGE_URL) return pick(new SystemOneJudge(env.TRUST_JUDGE_URL, env.TRUST_JUDGE_MODEL || "kev-4b", env.TRUST_JUDGE_KEY, timeout ?? 5000), timeoutWarning);
   if (mode === "workers-ai") return pick(new HeuristicJudge(), "TRUST_JUDGE=workers-ai but there is no Workers AI binding (AI). Run `npm run dev`, not `dev:offline`, and check wrangler.jsonc has the ai binding. Using the heuristic.");
   if (mode === "systemone") return pick(new HeuristicJudge(), "TRUST_JUDGE=systemone but TRUST_JUDGE_URL is not set. Using the heuristic.");
   if (mode !== "auto") return pick(new HeuristicJudge(), `Unknown TRUST_JUDGE "${mode}". Using the heuristic.`);
   return pick(new HeuristicJudge());
+}
+
+// ---------- per-space judge choice ----------
+// The operator defines named judges in TRUST_JUDGE_PROFILES and picks one per space. A profile
+// replaces the whole judge setup for that space, second opinion included, so a space set to an
+// on-Cloudflare judge never inherits the server's off-Cloudflare second opinion. Keys are named,
+// never stored: key_secret is the name of a Worker secret holding the bearer token.
+//
+// TRUST_JUDGE_PROFILES='{"kev-eu":{"judge":"systemone","url":"https://kev.example.eu","model":"kev-4b","key_secret":"KEV_EU_KEY"}}'
+//
+// Always available: "default" (the server's TRUST_JUDGE* settings, as before), "heuristic"
+// (nothing leaves the Worker) and "workers-ai" (Clef-Flash on Cloudflare's Workers AI).
+
+export interface JudgeProfile {
+  judge: "heuristic" | "workers-ai" | "systemone";
+  model?: string;
+  url?: string;
+  key_secret?: string; // name of the Worker secret with the systemone bearer token
+  second?: string; // name of another profile to ask for a second opinion on unsure pairs
+}
+
+export type ProfileEnv = JudgeEnv & { TRUST_JUDGE_PROFILES?: string } & Record<string, unknown>;
+
+const BUILTIN_PROFILES: Record<string, JudgeProfile> = { heuristic: { judge: "heuristic" }, "workers-ai": { judge: "workers-ai" } };
+const PROFILE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** Every profile a space can be given, by name ("default" is the server's own settings). */
+export function judgeProfiles(env: ProfileEnv): { profiles: Record<string, JudgeProfile>; warning: string | null } {
+  const profiles: Record<string, JudgeProfile> = { ...BUILTIN_PROFILES };
+  if (!env.TRUST_JUDGE_PROFILES) return { profiles, warning: null };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(env.TRUST_JUDGE_PROFILES);
+  } catch {
+    return { profiles, warning: "TRUST_JUDGE_PROFILES is not valid JSON; only the built-in profiles are available." };
+  }
+  const bad: string[] = [];
+  for (const [name, p] of Object.entries((raw && typeof raw === "object" ? raw : {}) as Record<string, any>)) {
+    const ok = PROFILE_NAME.test(name) && name !== "default" && p && ["heuristic", "workers-ai", "systemone"].includes(p.judge) && (p.judge !== "systemone" || typeof p.url === "string");
+    if (ok) profiles[name] = { judge: p.judge, model: p.model, url: p.url, key_secret: p.key_secret, second: p.second };
+    else bad.push(name);
+  }
+  return { profiles, warning: bad.length ? `TRUST_JUDGE_PROFILES: ignored ${bad.join(", ")} (needs a lowercase name, judge heuristic | workers-ai | systemone, and a url for systemone).` : null };
+}
+
+export function isProfile(env: ProfileEnv, name: string) {
+  return name === "default" || name in judgeProfiles(env).profiles;
+}
+
+/**
+ * The judge settings for a space set to `name`: the server's own for "default" (or an unknown
+ * name, which the setter refuses anyway), otherwise only what the profile says.
+ */
+export function envForProfile(env: ProfileEnv, name: string | null | undefined): JudgeEnv {
+  const { profiles } = judgeProfiles(env);
+  const p = name && name !== "default" ? profiles[name] : undefined;
+  if (!p) return env;
+  const s = p.second && p.second !== name ? profiles[p.second] : undefined;
+  const secret = (k?: string) => (k && typeof env[k] === "string" ? (env[k] as string) : undefined);
+  return {
+    AI: env.AI,
+    TRUST_JUDGE_TIMEOUT_MS: env.TRUST_JUDGE_TIMEOUT_MS,
+    TRUST_JUDGE_THRESHOLDS: env.TRUST_JUDGE_THRESHOLDS,
+    TRUST_JUDGE_UNSURE_BELOW: env.TRUST_JUDGE_UNSURE_BELOW,
+    TRUST_JUDGE: p.judge,
+    TRUST_JUDGE_MODEL: p.model,
+    TRUST_JUDGE_URL: p.url,
+    TRUST_JUDGE_KEY: secret(p.key_secret),
+    ...(s && s.judge !== "heuristic"
+      ? { TRUST_JUDGE_SECOND: s.judge, TRUST_JUDGE_SECOND_MODEL: s.model, TRUST_JUDGE_SECOND_URL: s.url, TRUST_JUDGE_SECOND_KEY: secret(s.key_secret) }
+      : {}),
+  };
+}
+
+export type Egress = { where: "none" } | { where: "cloudflare"; service: "workers-ai" } | { where: "external"; host: string };
+
+/** Where memory text goes when this judge runs. */
+export function egressOf(judgeName: string, url: string | undefined): Egress {
+  if (judgeName.startsWith("systemone:")) {
+    let host = "unknown";
+    try {
+      host = new URL(url ?? "").host;
+    } catch {}
+    return { where: "external", host };
+  }
+  if (judgeName.startsWith("workers-ai:")) return { where: "cloudflare", service: "workers-ai" };
+  return { where: "none" };
 }

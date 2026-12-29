@@ -46,7 +46,7 @@ export interface Entry {
   corroborations?: Corroboration[];
   superseded_by?: string | null;
   // Set on the value returned by remember() when the write was merged into an existing entry.
-  deduped?: { into: string; judge: string; confidence: number } | null;
+  deduped?: { into: string; judge: string; confidence: number; echo?: boolean } | null;
   // Open "the judge wasn't sure" notes involving this memory, visible to every agent that recalls it.
   unsure?: UnsureNote[];
 }
@@ -75,6 +75,8 @@ export interface Corroboration {
   supervisor: string;
   step: number;
   sources: SourceRef[];
+  parents: string[]; // what the write was derived from: they lend trust only while they stand
+  echo?: boolean; // its session had already recalled the memory, so it isn't an independent witness
   judge: string;
   confidence: number;
   at: number;
